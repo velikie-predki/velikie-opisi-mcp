@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from threading import RLock
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from .preset_cache import PresetCache
+
+
+class ApiError(RuntimeError):
+    pass
+
+
+class ConnectionFailed(ApiError):
+    pass
+
+
+class SessionExpired(ApiError):
+    pass
+
+
+LOGIN_REFUSALS = {
+    "Недействительный ключ MCP.",
+    "Слишком много попыток входа. Повторите через 15 минут.",
+    "Сначала завершите текущую сессию MCP.",
+}
+
+
+class Client:
+    """One stdio process owns one isolated website session, kept only in memory."""
+
+    def __init__(self, base_url: str | None = None, transport: httpx.BaseTransport | None = None):
+        base = (base_url or os.environ.get("VO_URL", "https://inv.velikie.org")).rstrip("/")
+        parsed = urlsplit(base)
+        local = parsed.hostname in {"localhost", "127.0.0.1", "::1"} or (parsed.hostname or "").endswith(".localhost")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment or not parsed.hostname:
+            raise ValueError("VO_URL must be a site URL without credentials, query or fragment")
+        if parsed.scheme != "https" and not (parsed.scheme == "http" and local):
+            raise ValueError("VO_URL requires HTTPS (HTTP is allowed only on localhost)")
+        self.http = httpx.Client(base_url=base + "/", timeout=httpx.Timeout(120, connect=15),
+            follow_redirects=False, trust_env=False, transport=transport,
+            headers={"User-Agent": "VelikieOpisiMCP/0.1.0", "Accept": "application/json"})
+        self.csrf: str | None = None
+        self.authenticated = False
+        self.build: dict[str, Any] = {}
+        self.auto_login = True
+        self.preset_cache = PresetCache()
+        self._ready_lock = RLock()
+
+    def close(self) -> None:
+        self.preset_cache.clear()
+        self.http.close()
+
+    @staticmethod
+    def params(values: dict[str, Any]) -> list[tuple[str, str]]:
+        result = []
+        for key, value in values.items():
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                result.extend((key + "[]", str(v)) for v in value)
+            elif isinstance(value, dict):
+                result.append((key, json.dumps(value, ensure_ascii=True)))
+            else:
+                result.append((key, str(int(value)) if isinstance(value, bool) else str(value)))
+        return result
+
+    def request(self, action: str, *, params: dict | None = None, data: Any = None,
+                body: Any = None, files: Any = None, post: bool = False, key: str | None = None) -> dict:
+        query = self.params({"api_action": action, **(params or {})})
+        headers = {"X-VO-CSRF": self.csrf or ""} if post else {}
+        if key is not None:
+            headers["X-VO-API-Key"] = key
+        try:
+            response = self.http.request("POST" if post else "GET", "vp_api.php", params=query,
+                data=data, json=body, files=files, headers=headers)
+        except httpx.HTTPError as exc:
+            raise ConnectionFailed("VO connection failed; the operation was not retried. Check its state before repeating.") from exc
+        if action == "inventory_recognition" and response.status_code in (408, 502, 503, 504):
+            raise ConnectionFailed(f"VO temporarily unavailable (HTTP {response.status_code}).")
+        if 300 <= response.status_code < 400:
+            raise ApiError("VO returned a redirect; configure the final HTTPS site URL")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ApiError(f"VO returned a non-JSON response (HTTP {response.status_code})") from exc
+        if not isinstance(payload, dict):
+            raise ApiError("Invalid VO response")
+        result = payload.get("result", payload)
+        if not isinstance(result, dict):
+            raise ApiError("Invalid VO result")
+        if response.is_error or payload.get("success") is False or (isinstance(result, dict) and result.get("success") is False):
+            # Never echo the HTTP request, credentials, cookies or unbounded server HTML.
+            message = payload.get("error") or result.get("errors") or payload.get("errors") or f"HTTP {response.status_code}"
+            if response.status_code == 403 and isinstance(message, str) and message.startswith("Сессия истекла."):
+                raise SessionExpired("Сессия истекла. Переподключитесь.")
+            if key is not None and action == "login":
+                if response.status_code == 403 and isinstance(message, str) and message in LOGIN_REFUSALS:
+                    raise ApiError(message)
+                raise ApiError(f"Не удалось войти в ВО по ключу MCP (HTTP {response.status_code}).")
+            message = str(message)
+            raise ApiError((message.replace(key, "[redacted]") if key else message)[:2000])
+        if int(result.get("filesFailed", 0) or 0) > 0:
+            raise ApiError("Some files failed; inspect the upload process before repeating: " + str(result.get("errors", []))[:1500])
+        if action in {"session", "login", "logout"}:
+            return {k: result[k] for k in ("csrf", "authenticated", "trusted", "user_id", "can_enter_closed", "sysBuild", "sysBuildSub") if k in result}
+        return result
+
+    def session(self) -> dict:
+        result = self.request("session")
+        csrf = result.pop("csrf", None)
+        if csrf != self.csrf or bool(result.get("authenticated")) != self.authenticated:
+            self.preset_cache.clear()
+        self.csrf = csrf
+        self.authenticated = bool(result.get("authenticated"))
+        self.build = {k: result[k] for k in ("sysBuild", "sysBuildSub") if k in result}
+        return result
+
+    def ready(self) -> None:
+        with self._ready_lock:
+            if not self.csrf:
+                self.session()
+            if self.auto_login and os.environ.get("VO_API_KEY"):
+                self.auto_login = False
+                self.login()
+
+    def login(self) -> dict:
+        with self._ready_lock:
+            key = os.environ.get("VO_API_KEY", "")
+            if not key:
+                raise ApiError("Configure VO_API_KEY in the MCP server environment")
+            self.preset_cache.clear()
+            state = self.session()
+            self.auto_login = False
+            if self.authenticated:
+                return state
+            result = self.request("login", post=True, key=key)
+            self.csrf = result.pop("csrf", None)
+            self.authenticated = bool(result.get("authenticated"))
+            self.build = {k: result[k] for k in ("sysBuild", "sysBuildSub") if k in result}
+            return result
+
+    def logout(self) -> dict:
+        self.preset_cache.clear()
+        self.auto_login = False
+        self.session()
+        result = self.request("logout", post=True)
+        self.http.cookies.clear()
+        self.csrf = None
+        self.authenticated = False
+        self.auto_login = False
+        result.pop("csrf", None)
+        return result
+
+    def read(self, action: str, **params: Any) -> dict:
+        self.ready()
+        return self.request(action, params=params)
+
+    def inventory_recognition(self, body: dict) -> dict:
+        with self._ready_lock:
+            key = os.environ.get("VO_API_KEY") if self.auto_login or self.authenticated else None
+            if self.authenticated and self.csrf:
+                try:
+                    return self.request("inventory_recognition", body=body, post=True)
+                except SessionExpired:
+                    if not key:
+                        raise
+            elif not key:
+                raise ApiError("Для распознавания настройте VO_API_KEY в окружении MCP или войдите по ключу.")
+
+            result = self.request("inventory_recognition", body=body, post=True, key=key)
+            session = result.pop("mcp_session", None)
+            if not isinstance(session, dict) or session.get("authenticated") is not True:
+                raise ApiError("VO did not establish an MCP recognition session")
+            csrf = session.get("csrf")
+            if not isinstance(csrf, str) or not csrf:
+                raise ApiError("VO did not establish an MCP recognition session")
+            self.preset_cache.clear()
+            self.csrf = csrf
+            self.authenticated = True
+            self.auto_login = False
+            self.build = {k: session[k] for k in ("sysBuild", "sysBuildSub") if k in session}
+            return result
+
+    def ajax(self, oper: str, params: dict | None = None, *, rows: list[dict] | None = None,
+             data: dict | None = None, files: Any = None, json_body: dict | None = None,
+             required_preset: str = "") -> dict:
+        self.ready()
+        if oper != "find" and not self.authenticated:
+            raise ApiError("Login is required")
+        if set(params or {}) & {"oper", "api_action", "mod", "vpsudo", "k"}:
+            raise ApiError("Reserved request parameter")
+        if rows is not None and json_body is not None:
+            raise ApiError("Provide either CRUD rows or JSON body")
+        def send() -> dict:
+            return self.request("ajax", params={"oper": oper, **self.build, **(params or {})},
+                body=rows if rows is not None else json_body, data=data, files=files, post=True)
+
+        values = params or {}
+        crud_read = (oper.startswith("crud") and values.get("crud") == "r" and not values.get("action")
+                     and rows is None and data is None and files is None and json_body is None)
+        if oper == "find" or crud_read:
+            # A CSRF refusal is issued before AJAX dispatch. Refresh and replay only reads.
+            csrf, authenticated = self.csrf, self.authenticated
+            try:
+                return send()
+            except SessionExpired:
+                with self._ready_lock:
+                    if csrf == self.csrf:
+                        self.session()
+                    if authenticated and not self.authenticated:
+                        self.login()
+                return send()
+        if oper == "presetManage":
+            action = values.get("action")
+            if action in {"save", "delete", "copy", "import"}:
+                return self.preset_cache.mutate(send)
+            named_read = (action == "list"
+                or (action == "export" and not values.get("fromDocument") and values.get("srcTitle"))
+                or (action == "load" and values.get("cat") == 2 and values.get("type", 0) == 0))
+            if named_read and rows is None and data is None and files is None and json_body is None:
+                # Even a cached preset must not outlive a rotated login key.
+                if not self.session().get("can_enter_closed", False):
+                    raise ApiError("Login or closed-area access expired")
+                key = json.dumps(values, sort_keys=True, ensure_ascii=True)
+                return self.preset_cache.read(key, send, required_preset)
+        return send()
+
+    def upload(self, oper: str, params: dict, path: str, field: str) -> dict:
+        source = Path(path).expanduser().resolve(strict=True)
+        if not source.is_file():
+            raise ApiError("A regular local file is required")
+        with source.open("rb") as stream:
+            return self.ajax(oper, params, files=[(field + "[]", (source.name, stream, "application/octet-stream"))])

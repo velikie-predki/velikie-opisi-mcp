@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "velikie-opisi-mcp"
+version = "0.1.0"
+description = "Public MCP client/server for Velikie Opisi"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["mcp>=2.2,<3", "httpx>=0.28,<1", "pydantic>=2,<3"]
+
+[project.urls]
+Homepage = "https://inv.velikie.org"
+
+[project.scripts]
+velikie-opisi-mcp = "velikie_opisi_mcp.server:main"
+velikie-opisi-antigravity-usage = "velikie_opisi_mcp.antigravity_usage:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

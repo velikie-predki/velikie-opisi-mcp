@@ -1,0 +1,22 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+
+# Local credentials, MCP settings and work files
+.env
+.env.*
+.mcp.json
+.codex/
+.agents/
+.gemini/
+*.log
+*.jsonl
+benchmarks/
+scratch/
+runtime/

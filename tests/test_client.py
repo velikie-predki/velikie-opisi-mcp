@@ -1,0 +1,539 @@
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from mcp.server.mcpserver.exceptions import ToolError
+
+from velikie_opisi_mcp.client import ApiError, Client, SessionExpired
+from velikie_opisi_mcp import server
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+class ClientTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {"VO_API_KEY": ""})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+
+    def make(self, handler):
+        client = Client("https://example.test", httpx.MockTransport(handler))
+        self.addCleanup(client.close)
+        return client
+
+    def test_login_keeps_secret_out_of_tool_arguments_result_and_url(self):
+        seen = []
+        def handle(req):
+            seen.append(req)
+            action = req.url.params["api_action"]
+            data = {"csrf": "new" if action == "login" else "old", "authenticated": action == "login",
+                    "email": "alice@example.test", "key": "test-key"}
+            return httpx.Response(200, json={"success": True, "result": data})
+        c = self.make(handle)
+        with patch.dict(os.environ, {"VO_API_KEY": "test-key"}):
+            with patch.object(server, "client", c):
+                result = server.login()
+        self.assertEqual(result, {"authenticated": True})
+        self.assertEqual(c.csrf, "new")
+        self.assertEqual(seen[1].headers["X-VO-CSRF"], "old")
+        self.assertEqual(seen[1].headers["X-VO-API-Key"], "test-key")
+        self.assertNotIn("X-VO-API-Key", seen[0].headers)
+        self.assertNotIn("test-key", str(seen[1].url))
+        self.assertEqual(seen[1].content, b"")
+
+    def test_no_retry_on_uncertain_write(self):
+        calls = []
+        def handle(req):
+            calls.append(req)
+            raise httpx.ReadTimeout("lost", request=req)
+        c = self.make(handle); c.csrf = "x"; c.authenticated = True
+        with self.assertRaisesRegex(ApiError, "not retried"):
+            c.ajax("crudProjectList", {"crud": "c"}, rows=[{}])
+        self.assertEqual(len(calls), 1)
+
+    async def test_recognition_starts_with_key_and_finishes_without_status_call(self):
+        seen = []
+        ticket = '1' * 32
+
+        def handle(req):
+            self.assertEqual(req.url.params['api_action'], 'inventory_recognition')
+            seen.append(req)
+            body = json.loads(req.content)
+            self.assertEqual(body['max_targets'], 50)
+            if body['batch_id'] is None:
+                self.assertEqual(req.headers['X-VO-API-Key'], 'fixture-key')
+                return httpx.Response(200, json={'result': {
+                    'batch_id': ticket, 'prompt': 'full prompt', 'inventory_schema': {'language': 'RU'},
+                    'images': [{'image_id': 1, 'image_base64': '/9j/'}],
+                    'mcp_session': {'csrf': 'new', 'authenticated': True, 'sysBuild': 123},
+                }}, headers={'Set-Cookie': 'VOMCPSESSID=fixture; Path=/'})
+            self.assertEqual(body['batch_id'], ticket)
+            self.assertEqual(body['results'], [{'image_id': 1, 'text': '[]', 'empty': True}])
+            self.assertNotIn('X-VO-API-Key', req.headers)
+            self.assertEqual(req.headers['X-VO-CSRF'], 'new')
+            self.assertEqual(req.headers['Cookie'], 'VOMCPSESSID=fixture')
+            return httpx.Response(200, json={'result': {'complete': True, 'images': [],
+                'receipt': {'recognized': 1, 'total': 1, 'result_rows': 0}, 'total_usage': {'input_tokens': 40}}})
+
+        c = self.make(handle)
+        with patch.dict(os.environ, {'VO_API_KEY': 'fixture-key'}), patch.object(server, 'client', c):
+            first = await server.inventory_recognition_exchange(101)
+            last = await server.inventory_recognition_exchange(101, ticket, [server.RecognitionSheetResult(
+                image_id=1, text='[]', empty=True)])
+        self.assertEqual(len(seen), 2)
+        self.assertNotIn('fixture-key', str(seen[0].url))
+        self.assertNotIn(b'fixture-key', seen[0].content)
+        initial = json.loads(first[0].text)
+        self.assertNotIn('mcp_session', initial)
+        self.assertEqual(initial['prompt'], 'full prompt')
+        self.assertEqual(first[-1].mime_type, 'image/jpeg')
+        self.assertEqual(json.loads(last[0].text)['receipt']['recognized'], 1)
+        self.assertEqual(c.build, {'sysBuild': 123})
+
+    async def test_recognition_retries_the_same_submission_with_requested_delays(self):
+        expected_delays = [1, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 1800, 1800]
+        ticket = "a" * 32
+        requests = []
+
+        def handle(req):
+            requests.append(req.content)
+            if len(requests) == 1:
+                # The site might have accepted a submission before the response was lost.
+                raise httpx.ReadError("connection lost", request=req)
+            if len(requests) <= len(expected_delays):
+                return httpx.Response(503, text="temporarily unavailable")
+            return httpx.Response(200, json={"result": {"complete": True}})
+
+        client = self.make(handle)
+        client.authenticated = True
+        client.csrf = "test-csrf"
+        results = [server.RecognitionSheetResult(image_id=1, text="[]", empty=True)]
+        with (patch.object(server, "client", client), patch.object(server, "sleep", new_callable=AsyncMock) as wait,
+              self.assertLogs(server.__name__, level="WARNING")):
+            self.assertEqual(await server.inventory_recognition_submit(101, ticket, results), {"complete": True})
+        self.assertEqual([call.args[0] for call in wait.await_args_list], expected_delays)
+        self.assertEqual(len(requests), len(expected_delays) + 1)
+        self.assertEqual(len(set(requests)), 1)
+        self.assertEqual(json.loads(requests[0])["batch_id"], ticket)
+
+    async def test_recognition_does_not_retry_an_access_error(self):
+        client = self.make(lambda req: httpx.Response(403, json={"error": "access denied"}))
+        client.authenticated = True
+        client.csrf = "test-csrf"
+        with patch.object(server, "client", client), patch.object(server, "sleep", new_callable=AsyncMock) as wait:
+            with self.assertRaisesRegex(ToolError, "access denied"):
+                await server.inventory_recognition_exchange(101)
+        wait.assert_not_awaited()
+
+    async def test_cancelling_a_wait_stops_recognition_retries(self):
+        requests = []
+        sleeping = asyncio.Event()
+
+        def handle(req):
+            requests.append(req)
+            return httpx.Response(502)
+
+        async def pause(delay):
+            sleeping.set()
+            await asyncio.Future()
+
+        client = self.make(handle)
+        client.authenticated = True
+        client.csrf = "test-csrf"
+        with (patch.object(server, "client", client), patch.object(server, "sleep", side_effect=pause),
+              self.assertLogs(server.__name__, level="WARNING")):
+            task = asyncio.create_task(server.inventory_recognition_exchange(101))
+            await asyncio.wait_for(sleeping.wait(), timeout=1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(len(requests), 1)
+
+    async def test_document_job_keeps_its_scope_on_every_request(self):
+        requested = []
+        ticket = 'e' * 32
+        row = server.RecognitionSheetResult(image_id=1, text='[]', empty=True)
+        def recognition(body):
+            requested.append(body)
+            return {'images': []}
+        with patch.object(server, 'api') as client:
+            client.return_value.inventory_recognition.side_effect = recognition
+            await server.inventory_recognition_exchange(13, dtype=1, jid=72)
+            await server.inventory_recognition_submit(13, ticket, [row], dtype=1, jid=72)
+            await server.inventory_recognition_empty(13, ticket, dtype=1, jid=72)
+            await server.inventory_recognition_status(13, dtype=1, jid=72)
+        self.assertEqual([body['action'] for body in requested], ['exchange', 'submit', 'retry_empty', 'status'])
+        for body in requested:
+            self.assertEqual((body['did'], body['dtype'], body['jid']), (13, 1, 72))
+            self.assertNotIn('inventory_id', body)
+        self.assertEqual(requested[2]['batch_id'], ticket)
+        self.assertNotIn('results', requested[2])
+
+    async def test_ocr_submission_accepts_current_app_scratch_and_rejects_outside_or_two_sources(self):
+        conversation = "12345678-abcd-ef01-2345-6789abcdef01"
+        ticket = "a" * 32
+        snapshot = {"conversation_id": conversation}
+        data = [{"image_id": 1, "text": "[]", "empty": True}]
+        with tempfile.TemporaryDirectory() as root, patch.object(Path, "home", return_value=Path(root)):
+            scratch = Path(root) / ".gemini" / "antigravity" / "brain" / conversation / "scratch" / "results.json"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text(json.dumps(data), encoding="utf-8-sig")
+            outside = Path(root) / "results.json"
+            outside.write_text(json.dumps(data), encoding="utf-8")
+            with patch.object(server, "_inventory_recognition", return_value={"complete": True}) as submit:
+                self.assertEqual(await server.inventory_recognition_submit(101, ticket, usage_snapshot=snapshot,
+                                                                     results_file=str(scratch)), {"complete": True})
+                self.assertEqual(submit.call_args.kwargs["results"], data)
+                with self.assertRaises(server.ToolError):
+                    await server.inventory_recognition_submit(101, ticket, usage_snapshot=snapshot, results_file=str(outside))
+                with self.assertRaises(server.ToolError):
+                    await server.inventory_recognition_submit(101, ticket, [server.RecognitionSheetResult(**data[0])],
+                                                        snapshot, results_file=str(scratch))
+                scratch.write_text(json.dumps(data * (server.MAX_RECOGNITION_TARGETS + 1)), encoding="utf-8")
+                with self.assertRaises(server.ToolError):
+                    await server.inventory_recognition_submit(101, ticket, usage_snapshot=snapshot, results_file=str(scratch))
+                submit.assert_called_once()
+
+    def test_recognition_tools_accept_results_files(self):
+        tools = {tool.name: tool.parameters for tool in server.app._tool_manager.list_tools()}
+        for name in ("inventory_recognition_exchange", "inventory_recognition_submit"):
+            self.assertIn("results_file", tools[name]["properties"])
+
+    def test_search_refreshes_expired_anonymous_session(self):
+        calls = []
+        def handle(req):
+            action = req.url.params["api_action"]
+            calls.append(action)
+            if action == "session":
+                return httpx.Response(200, json={"result": {"csrf": "fresh", "sysBuild": 118}},
+                    headers={"Set-Cookie": "VOMCPSESSID=fresh-session; Path=/"})
+            if req.headers["X-VO-CSRF"] == "stale":
+                return httpx.Response(403, json={"success": False, "error": "Сессия истекла. Переподключитесь."})
+            self.assertEqual(req.headers["X-VO-CSRF"], "fresh")
+            self.assertEqual(req.headers["Cookie"], "VOMCPSESSID=fresh-session")
+            self.assertEqual(req.url.params["sysBuild"], "118")
+            return httpx.Response(200, json={"success": True, "thisCnt": 1})
+        c = self.make(handle)
+        c.csrf = "stale"
+        self.assertEqual(c.ajax("find")["thisCnt"], 1)
+        self.assertEqual(calls, ["ajax", "session", "ajax"])
+
+    def test_search_restores_authenticated_session_before_retry(self):
+        calls = []
+        def handle(req):
+            action = req.url.params["api_action"]
+            calls.append(action)
+            if action == "session":
+                return httpx.Response(200, json={"result": {"csrf": "fresh", "authenticated": False}})
+            if action == "login":
+                self.assertEqual(req.headers["X-VO-API-Key"], "fixture-key")
+                return httpx.Response(200, json={"result": {"csrf": "authenticated", "authenticated": True}})
+            if req.headers["X-VO-CSRF"] == "stale":
+                return httpx.Response(403, json={"success": False, "error": "Сессия истекла."})
+            self.assertEqual(req.headers["X-VO-CSRF"], "authenticated")
+            return httpx.Response(200, json={"thisCnt": 1})
+        c = self.make(handle)
+        c.csrf, c.authenticated, c.auto_login = "stale", True, False
+        with patch.dict(os.environ, {"VO_API_KEY": "fixture-key"}):
+            self.assertEqual(c.ajax("find")["thisCnt"], 1)
+        self.assertEqual(calls, ["ajax", "session", "session", "login", "ajax"])
+
+    def test_expired_session_retries_search_once_and_never_retries_writes(self):
+        for operation, params, expected in [
+            ("find", {}, ["ajax", "session", "ajax"]),
+            ("crudFundList", {"crud": "r"}, ["ajax", "session", "ajax"]),
+            ("crudFundList", {"crud": "u"}, ["ajax"]),
+        ]:
+            calls = []
+            def handle(req):
+                action = req.url.params["api_action"]
+                calls.append(action)
+                if action == "session":
+                    return httpx.Response(200, json={"result": {"csrf": "new", "authenticated": True}})
+                return httpx.Response(403, json={"success": False, "error": "Сессия истекла."})
+            c = self.make(handle)
+            c.csrf, c.authenticated = "old", True
+            with self.assertRaises(ApiError):
+                c.ajax(operation, params)
+            self.assertEqual(calls, expected)
+
+    def test_admin_list_refreshes_session_and_uses_current_build(self):
+        calls = []
+
+        def handle(req):
+            action = req.url.params["api_action"]
+            calls.append(action)
+            if action == "session":
+                return httpx.Response(200, json={"result": {"csrf": "fresh", "authenticated": True, "sysBuild": 119}})
+            self.assertEqual(req.url.params["crud"], "r")
+            if req.headers["X-VO-CSRF"] == "stale":
+                return httpx.Response(403, json={"error": "Сессия истекла. Переподключитесь."})
+            self.assertEqual(req.headers["X-VO-CSRF"], "fresh")
+            self.assertEqual(req.url.params["sysBuild"], "119")
+            return httpx.Response(200, json={"success": True, "table": [{"id": 7}]})
+
+        c = self.make(handle)
+        c.csrf, c.authenticated = "stale", True
+        with patch.object(server, "client", c):
+            self.assertEqual(server.admin_list("funds", {"aid": 69}, limit=1)["table"], [{"id": 7}])
+        self.assertEqual(calls, ["ajax", "session", "ajax"])
+
+    def test_login_preserves_known_refusals_and_hides_unexpected_server_text(self):
+        for error, expected, error_type in [
+            ("Сессия истекла. Переподключитесь.", "Сессия истекла. Переподключитесь.", SessionExpired),
+            ("Недействительный ключ MCP.", "Недействительный ключ MCP.", ApiError),
+            ("Слишком много попыток входа. Повторите через 15 минут.", "Слишком много попыток входа. Повторите через 15 минут.", ApiError),
+            ("Unexpected error with fixture-key", "Не удалось войти в ВО по ключу MCP (HTTP 403).", ApiError),
+        ]:
+            with self.subTest(error=error):
+                c = self.make(lambda req: httpx.Response(403, json={"error": error}))
+                with self.assertRaises(error_type) as refusal:
+                    c.request("login", post=True, key="fixture-key")
+                self.assertEqual(str(refusal.exception), expected)
+
+    def test_deliberate_login_after_failure_refreshes_destroyed_session(self):
+        state = {"generation": 0}
+        def handle(req):
+            if req.url.params["api_action"] == "session":
+                return httpx.Response(200, json={"result": {"csrf": str(state["generation"]), "authenticated": False}})
+            self.assertEqual(req.headers["X-VO-CSRF"], str(state["generation"]))
+            if state["generation"] == 0:
+                state["generation"] += 1
+                return httpx.Response(403, json={"success": False, "error": "Rejected key"})
+            return httpx.Response(200, json={"result": {"csrf": "authenticated-token", "authenticated": True}})
+        c = self.make(handle)
+        with patch.dict(os.environ, {"VO_API_KEY": "test-key"}):
+            with self.assertRaises(ApiError):
+                c.login()
+            self.assertTrue(c.login()["authenticated"])
+
+    def test_redirect_never_forwards_credentials(self):
+        calls = []
+        def handle(req):
+            calls.append(req)
+            return httpx.Response(302, headers={"Location": "https://other.test"})
+        c = self.make(handle); c.csrf = "x"
+        with self.assertRaisesRegex(ApiError, "redirect"):
+            c.request("login", post=True, key="test-key")
+        self.assertEqual(len(calls), 1)
+
+    def test_session_cookies_are_isolated(self):
+        c1 = self.make(lambda req: httpx.Response(200, json={"result": {"csrf": "x"}}, headers={"set-cookie": "VOMCPSESSID=one; Path=/"}))
+        c2 = self.make(lambda req: httpx.Response(200, json={"result": {"csrf": "y"}}))
+        c1.session(); c2.session()
+        self.assertEqual(c1.http.cookies.get("VOMCPSESSID"), "one")
+        self.assertIsNone(c2.http.cookies.get("VOMCPSESSID"))
+
+    def test_server_error_and_partial_upload_are_errors(self):
+        for payload in [{"success": False, "errors": ["denied"]}, {"success": True, "filesFailed": 1, "errors": ["bad file"]}]:
+            c = self.make(lambda req, p=payload: httpx.Response(200, json=p))
+            with self.assertRaises(ApiError):
+                c.request("ajax", post=True)
+
+    def test_nested_search_failure_is_error(self):
+        c = self.make(lambda req: httpx.Response(200, json={"result": {"success": False, "errors": ["search failed"]}}))
+        with self.assertRaisesRegex(ApiError, "search failed"):
+            c.request("ajax", post=True)
+
+    def test_params_encode_php_arrays_booleans_and_objects(self):
+        self.assertEqual(Client.params({"archives": [1, 2], "useMorphology": True, "filter": {"id": 3}}),
+            [("archives[]", "1"), ("archives[]", "2"), ("useMorphology", "1"), ("filter", '{"id": 3}')])
+
+    def test_reject_insecure_remote_url_and_embedded_credentials(self):
+        for url in ["http://example.test", "https://alice:secret@example.test", "https://example.test/?token=x"]:
+            with self.assertRaises(ValueError):
+                Client(url)
+
+    def test_reserved_routing_parameter_cannot_be_overridden(self):
+        c = self.make(lambda req: self.fail("unexpected request")); c.csrf = "x"; c.authenticated = True
+        with self.assertRaisesRegex(ApiError, "Reserved"):
+            c.ajax("crudProjectList", {"oper": "other"})
+
+    def test_crud_keeps_json_body_intact(self):
+        requests = []
+        c = self.make(lambda req: requests.append(req) or httpx.Response(200, json={"success": True}))
+        c.csrf = "x"; c.authenticated = True
+        rows = [{"id": 12, "pTitle": "Test"}]
+        c.ajax("crudProjectList", {"crud": "u"}, rows=rows)
+        self.assertEqual(json.loads(requests[0].content), rows)
+        self.assertEqual(requests[0].url.params["crud"], "u")
+
+    def test_site_build_is_forwarded_to_existing_ajax_guard(self):
+        requests = []
+        def handle(req):
+            requests.append(req)
+            if req.url.params["api_action"] == "session":
+                return httpx.Response(200, json={"result": {"csrf": "x", "sysBuild": 123, "sysBuildSub": 4}})
+            return httpx.Response(200, json={"success": True})
+        c = self.make(handle)
+        c.ajax("find", {"limit": 2})
+        self.assertEqual(requests[-1].url.params["sysBuild"], "123")
+        self.assertEqual(requests[-1].url.params["sysBuildSub"], "4")
+
+    def test_upload_uses_existing_php_multipart_name(self):
+        requests = []
+        c = self.make(lambda req: requests.append(req) or httpx.Response(200, json={"success": True}))
+        c.csrf = "x"; c.authenticated = True
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scan.jpg"; path.write_bytes(b"image")
+            c.upload("docManage", {"action": "upload"}, str(path), "docUpload")
+        self.assertIn(b'name="docUpload[]"', requests[0].content)
+        self.assertIn(b"image", requests[0].content)
+
+    def test_interrupted_upload_reports_process_and_does_not_retry(self):
+        actions = []
+
+        def handle(req):
+            action = req.url.params["action"]
+            actions.append(action)
+            if action == "uploadInit":
+                return httpx.Response(200, json={"processId": 78979})
+            index = json.loads(req.url.params["uploadIdxArr"])[0]
+            if index == 1:
+                return httpx.Response(403, json={"error": "Сессия истекла. Переподключитесь."})
+            return httpx.Response(200, json={"success": True, "filesSuccessful": 1})
+
+        c = self.make(handle)
+        c.csrf, c.authenticated = "fixture", True
+        with tempfile.TemporaryDirectory() as directory, patch.object(server, "client", c):
+            paths = []
+            for index in range(3):
+                path = Path(directory) / f"page-{index}.jpg"
+                path.write_bytes(b"fixture")
+                paths.append(str(path))
+            with self.assertRaisesRegex(ToolError, r"processId=78979.*1 из 3.*индекс запроса: 1.*Сессия истекла"):
+                server.upload_images(214078, 0, paths)
+        self.assertEqual(actions, ["uploadInit", "upload", "upload"])
+
+    def test_resume_upload_checks_identity_and_hash_before_sending_only_missing(self):
+        def exercise(*, owner=10014, mismatch=False):
+            sent = []
+            finished = None
+
+            def original(index):
+                digest = hashlib.sha256(bytes([index])).hexdigest()
+                return {"id": index + 1, "processId": 9, "did": 7, "dtype": 0, "uploadIdx": index,
+                    "originalName": f"page{index}.jpg", "originalSize": 1, "creationUID": 10014,
+                    "origSha256": "0" * 64 if mismatch and index == 0 else digest}
+
+            def handle(req):
+                nonlocal finished
+                p = req.url.params
+                if p["api_action"] == "session":
+                    return httpx.Response(200, json={"result": {"csrf": "x", "authenticated": True,
+                        "user_id": 10014, "can_enter_closed": True}})
+                self.assertEqual(p["did"], "7")
+                if p["oper"] == "crudFiles":
+                    table = [original(index) for index in sorted([0, 2, *sent])]
+                    return httpx.Response(200, json={"table": table, "totalCount": len(table)})
+                self.assertEqual(p["processId"], "9")
+                if p["action"] == "processGetStatus":
+                    return httpx.Response(200, json={"process": {"id": 9, "ptype": 0, "did": 7,
+                        "dtype": 0, "creationUID": owner, "finishedDT": finished, "unitsTotal": 3}})
+                if p["action"] == "upload":
+                    index, = json.loads(p["uploadIdxArr"])
+                    self.assertIn(f'filename="page{index}.jpg"'.encode(), req.content)
+                    sent.append(index)
+                    return httpx.Response(200, json={"success": True, "filesSuccessful": 1})
+                self.assertEqual(p["action"], "uploadFinish")
+                self.assertEqual(sent, [1])
+                finished = "done"
+                return httpx.Response(200, json={"success": True})
+
+            c = self.make(handle)
+            c.csrf, c.authenticated = "x", True
+            with tempfile.TemporaryDirectory() as directory, patch.object(server, "client", c):
+                paths = []
+                for index in range(3):
+                    path = Path(directory) / f"page{index}.jpg"
+                    path.write_bytes(bytes([index]))
+                    paths.append(str(path))
+                if owner != 10014 or mismatch:
+                    with self.assertRaises(ToolError):
+                        server.resume_upload_images(7, 0, 9, paths, finish=True)
+                    self.assertEqual(sent, [])
+                    self.assertIsNone(finished)
+                else:
+                    pushed = server.resume_upload_images(7, 0, 9, paths)
+                    self.assertEqual(pushed, {"processId": 9, "uploaded_indices": [1], "verified_files": 3, "finished": False})
+                    self.assertIsNone(finished)
+                    receipt = server.resume_upload_images(7, 0, 9, paths, finish=True)
+                    self.assertEqual(receipt["uploaded_indices"], [])
+                    self.assertTrue(receipt["finished"])
+                    self.assertEqual(sent, [1])
+
+        exercise()
+        exercise(owner=42)
+        exercise(mismatch=True)
+
+    def test_search_parser_handles_escaped_text_and_links(self):
+        parser = server.SearchRows()
+        parser.feed("<tr><td>A &amp; B<br>1900</td><td><a href='/doc/did1/'>Document</a></td></tr>")
+        self.assertEqual(parser.rows, [{"cells": ["A & B\n1900", "Document"], "links": [{"url": "/doc/did1/", "text": "Document"}]}])
+
+    def test_import_posts_mapping_in_body(self):
+        requests = []
+        c = self.make(lambda req: requests.append(req) or httpx.Response(200, json={"success": True}))
+        c.csrf = "x"; c.authenticated = True
+        with patch.object(server, "client", c):
+            server.import_apply(4, 0, 7, 2, {"colCfg": {"caseTitle": "A"}}, mode="loadToDocumentWithConfig")
+        self.assertNotIn("colCfg", requests[0].url.params)
+        self.assertIn(b"loadToDocumentWithConfig", requests[0].content)
+        self.assertIn(b"colCfg", requests[0].content)
+
+    def test_uncertain_import_preview_can_read_saved_matrix_without_resubmitting(self):
+        requests = []
+        matrix = [["007", "Saved title"]]
+
+        def handle(req):
+            requests.append(req)
+            if req.url.params["action"] == "upload":
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response", request=req)
+            self.assertEqual(req.url.params["action"], "readPreviews")
+            self.assertEqual(req.url.params["ditid"], "19")
+            return httpx.Response(200, json={"preview": {"id": 19, "data": matrix, "status": "unfinished"}})
+
+        c = self.make(handle); c.csrf = "x"; c.authenticated = True
+        with patch.object(server, "client", c):
+            with self.assertRaisesRegex(ToolError, "get_import_previews"):
+                server.import_preview(4, 0, 7, text="fixture")
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(server.get_import_previews(4, 0, 7, preview_id=19)["preview"]["data"], matrix)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[-1].url.params["did"], "7")
+        self.assertEqual(requests[-1].headers["X-VO-CSRF"], "x")
+
+    def test_every_search_scope_preserves_ajax_routing(self):
+        requests = []
+        c = self.make(lambda req: requests.append(req) or httpx.Response(200, json={"result": {"success": True, "foundArr": ""}}))
+        c.csrf = "x"
+        scopes = [("global", 0, 1), ("archive_funds", 1, 0), ("inventory_cases", 2, 1),
+            ("project_documents", 3, 2), ("document_records", 4, 3), ("project_records", 5, 3), ("catalog_projects", 6, 4)]
+        with patch.object(server, "client", c):
+            for scope, expected_type, expected_where in scopes:
+                server.search("query", scope=scope, parent_id=10, filters={"archives": [1, 2], "sortMode": 2})
+                params = requests[-1].url.params
+                self.assertEqual(int(params["findType"]), expected_type)
+                self.assertEqual(int(params["findWhere"]), expected_where)
+                self.assertEqual(params.get_list("archives[]"), ["1", "2"])
+                self.assertEqual(params["did"], "10")
+
+    def test_inventory_import_chooses_configuration_mode(self):
+        requests = []
+        c = self.make(lambda req: requests.append(req) or httpx.Response(200, json={"success": True}))
+        c.csrf = "x"; c.authenticated = True
+        with patch.object(server, "client", c):
+            server.import_apply(4, 0, 7, 2, {})
+        self.assertIn(b"action=loadToDocumentWithConfig", requests[0].content)
+
+
+if __name__ == "__main__":
+    unittest.main()
