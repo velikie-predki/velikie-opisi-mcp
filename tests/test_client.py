@@ -59,6 +59,72 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             c.ajax("crudProjectList", {"crud": "c"}, rows=[{}])
         self.assertEqual(len(calls), 1)
 
+    def test_process_images_refreshes_session_before_the_only_resize_request(self):
+        seen = []
+
+        def handle(req):
+            action = req.url.params["api_action"]
+            seen.append(action)
+            if action == "session":
+                return httpx.Response(200, json={"authenticated": False, "csrf": "anonymous"})
+            if action == "login":
+                self.assertEqual(req.headers["X-VO-CSRF"], "anonymous")
+                return httpx.Response(200, json={"authenticated": True, "csrf": "fresh", "sysBuild": 118})
+            self.assertEqual(req.url.params["action"], "resizeInit")
+            self.assertEqual(req.url.params["uploadProcessId"], "88")
+            self.assertEqual(req.headers["X-VO-CSRF"], "fresh")
+            return httpx.Response(200, json={"processId": 99})
+
+        c = self.make(handle)
+        c.csrf, c.authenticated, c.auto_login = "old", True, False
+        with patch.dict(os.environ, {"VO_API_KEY": "fixture"}), patch.object(server, "client", c):
+            self.assertEqual(server.process_images(42, 0, {"uploadProcessId": 88}), {"processId": 99})
+        self.assertEqual(seen, ["session", "session", "login", "ajax"])
+
+    def test_process_images_does_not_send_resize_without_csrf(self):
+        seen = []
+
+        def handle(req):
+            seen.append(req.url.params["api_action"])
+            return httpx.Response(200, json={"authenticated": True})
+
+        c = self.make(handle)
+        with patch.object(server, "client", c):
+            with self.assertRaisesRegex(ToolError, "Запрос на обработку не отправлен"):
+                server.process_images(42, 0, {})
+        self.assertEqual(seen, ["session"])
+
+    def test_process_images_reports_csrf_and_transport_failures_without_replay(self):
+        scenarios = (("csrf", "до запуска обработки"), ("transport", "началась ли обработка"))
+        for scenario, message in scenarios:
+            with self.subTest(scenario=scenario):
+                seen = []
+
+                def handle(req):
+                    action = req.url.params["api_action"]
+                    seen.append(action)
+                    if action == "session":
+                        return httpx.Response(200, json={"authenticated": True, "csrf": "fresh"})
+                    if scenario == "transport":
+                        raise httpx.ReadTimeout("lost", request=req)
+                    return httpx.Response(403, json={"error": "Сессия истекла. Переподключитесь."},
+                                          headers={"Set-Cookie": "VOMCPSESSID=fixture-replacement; Path=/"})
+
+                c = self.make(handle)
+                c.auto_login = False
+                c.http.cookies.set("VOMCPSESSID", "fixture-old")
+                with patch.object(server, "client", c):
+                    if scenario == "csrf":
+                        with self.assertLogs("velikie_opisi_mcp.client", "WARNING") as logs:
+                            with self.assertRaisesRegex(ToolError, message):
+                                server.process_images(42, 0, {})
+                        self.assertIn("sent_session_cookie=True, received_session_cookie=True", logs.output[0])
+                        self.assertNotIn("fixture-", logs.output[0])
+                    else:
+                        with self.assertRaisesRegex(ToolError, message):
+                            server.process_images(42, 0, {})
+                self.assertEqual(seen, ["session", "ajax"])
+
     async def test_recognition_starts_with_key_and_finishes_without_status_call(self):
         seen = []
         ticket = '1' * 32

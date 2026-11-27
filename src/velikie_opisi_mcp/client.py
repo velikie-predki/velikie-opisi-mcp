@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from threading import RLock
@@ -98,6 +99,12 @@ class Client:
             # Never echo the HTTP request, credentials, cookies or unbounded server HTML.
             message = payload.get("error") or result.get("errors") or payload.get("errors") or f"HTTP {response.status_code}"
             if response.status_code == 403 and isinstance(message, str) and message.startswith("Сессия истекла."):
+                sent_cookie = any(part.strip().startswith("VOMCPSESSID=")
+                                  for part in response.request.headers.get("Cookie", "").split(";"))
+                replacement_cookie = any(cookie.name == "VOMCPSESSID" for cookie in response.cookies.jar)
+                logging.getLogger(__name__).warning(
+                    "VO rejected CSRF for %s (sent_session_cookie=%s, received_session_cookie=%s)",
+                    action, sent_cookie, replacement_cookie)
                 raise SessionExpired("Сессия истекла. Переподключитесь.")
             if key is not None and action == "login":
                 if response.status_code == 403 and isinstance(message, str) and message in LOGIN_REFUSALS:
@@ -144,6 +151,18 @@ class Client:
             self.authenticated = bool(result.get("authenticated"))
             self.build = {k: result[k] for k in ("sysBuild", "sysBuildSub") if k in result}
             return result
+
+    def ensure_authenticated(self) -> None:
+        """Check the server session before starting a new operation with side effects."""
+        with self._ready_lock:
+            reconnect = self.authenticated or self.auto_login
+            self.session()
+            if not self.authenticated and reconnect and os.environ.get("VO_API_KEY"):
+                self.login()
+            if not self.authenticated:
+                raise ApiError("Войдите в ВО по ключу MCP.")
+            if not self.csrf:
+                raise ApiError("ВО не вернул токен сессии.")
 
     def logout(self) -> dict:
         self.preset_cache.clear()

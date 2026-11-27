@@ -18,7 +18,7 @@ from mcp.types import ImageContent, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from .antigravity_usage import valid_conversation
-from .client import ApiError, Client, ConnectionFailed
+from .client import ApiError, Client, ConnectionFailed, SessionExpired
 
 Entity = Literal["archives", "funds", "inventories", "cases", "projects", "documents", "records", "inventory_fields", "document_types", "document_fields", "images"]
 CRUD = {"archives": "crudArchiveList", "funds": "crudFundList", "inventories": "crudInventoryList",
@@ -971,7 +971,21 @@ def process_images(target_id: int, target_type: Literal[0, 1], options: dict[str
     """Запустить обработку образов через docManage/resizeInit. options — параметры штатной обработки:
     uploadProcessId, размеры, поворот, обрезка и т.п. Ответ содержит processId для image_process_status.
     """
-    return api().ajax("docManage", {**options, "did": target_id, "dtype": target_type, "action": "resizeInit"})
+    connection = api()
+    try:
+        connection.ensure_authenticated()
+    except ApiError as error:
+        raise ToolError(f"Не удалось подтвердить сессию ВО. Запрос на обработку не отправлен. {error}") from None
+
+    try:
+        return connection.ajax("docManage", {**options, "did": target_id, "dtype": target_type, "action": "resizeInit"})
+    except SessionExpired as error:
+        raise ToolError(f"{error} ВО отклонил запрос до запуска обработки.") from None
+    except ConnectionFailed:
+        raise ToolError("Связь с ВО прервалась. Проверьте в карточке описи или документа, началась ли обработка, "
+                        "прежде чем запускать её снова.") from None
+    except ApiError as error:
+        raise ToolError(str(error)) from None
 
 
 @app.tool(annotations=READ)
