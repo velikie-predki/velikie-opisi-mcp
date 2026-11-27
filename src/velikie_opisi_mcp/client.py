@@ -221,9 +221,11 @@ class Client:
                 body=rows if rows is not None else json_body, data=data, files=files, post=True)
 
         values = params or {}
-        crud_read = (oper.startswith("crud") and values.get("crud") == "r" and not values.get("action")
-                     and rows is None and data is None and files is None and json_body is None)
-        if oper == "find" or crud_read:
+        no_body = rows is None and data is None and files is None and json_body is None
+        crud_read = oper.startswith("crud") and values.get("crud") == "r" and not values.get("action")
+        document_export = (oper == "presetManage" and values.get("action") == "export"
+                           and values.get("fromDocument") in (1, "1"))
+        if oper == "find" or (no_body and (crud_read or document_export)):
             # A CSRF refusal is issued before AJAX dispatch. Refresh and replay only reads.
             csrf, authenticated = self.csrf, self.authenticated
             try:
@@ -242,7 +244,7 @@ class Client:
             named_read = (action == "list"
                 or (action == "export" and not values.get("fromDocument") and values.get("srcTitle"))
                 or (action == "load" and values.get("cat") == 2 and values.get("type", 0) == 0))
-            if named_read and rows is None and data is None and files is None and json_body is None:
+            if named_read and no_body:
                 # Even a cached preset must not outlive a rotated login key.
                 if not self.session().get("can_enter_closed", False):
                     raise ApiError("Login or closed-area access expired")

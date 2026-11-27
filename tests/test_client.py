@@ -352,6 +352,27 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(server.admin_list("funds", {"aid": 69}, limit=1)["table"], [{"id": 7}])
         self.assertEqual(calls, ["ajax", "session", "ajax"])
 
+    def test_export_current_fields_recovers_session_but_applying_a_preset_does_not_retry(self):
+        calls = []
+
+        def handle(req):
+            phase = req.url.params["api_action"]
+            action = req.url.params.get("action", phase)
+            calls.append(action)
+            if phase == "session":
+                return httpx.Response(200, json={"authenticated": True, "csrf": "fresh"})
+            if action == "export" and req.headers["X-VO-CSRF"] == "fresh":
+                return httpx.Response(200, json={"preset": {}})
+            return httpx.Response(403, json={"error": "Сессия истекла. Переподключитесь."})
+
+        c = self.make(handle)
+        c.csrf, c.authenticated, c.auto_login = "stale", True, False
+        with patch.object(server, "client", c):
+            self.assertEqual(server.read_field_preset(10, 0, target_id=42), {"preset": {}})
+            with self.assertRaises(SessionExpired):
+                server.apply_field_preset(42, 0, "fixture")
+        self.assertEqual(calls, ["export", "session", "export", "load"])
+
     def test_login_preserves_known_refusals_and_hides_unexpected_server_text(self):
         for error, expected, error_type in [
             ("Сессия истекла. Переподключитесь.", "Сессия истекла. Переподключитесь.", SessionExpired),
