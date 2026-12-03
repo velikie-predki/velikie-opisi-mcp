@@ -373,6 +373,23 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 server.apply_field_preset(42, 0, "fixture")
         self.assertEqual(calls, ["export", "session", "export", "load"])
 
+    def test_csrf_request_reference_is_safe_in_the_tool_error_and_log(self):
+        for raw_id, expected in (("0123456789abcdef", True), ("private-header-value", False)):
+            with self.subTest(expected=expected):
+                def handle(req):
+                    return httpx.Response(403, json={"error": "Сессия истекла. Переподключитесь."},
+                                          headers={"X-VO-CSRF-Request-ID": raw_id})
+
+                c = self.make(handle)
+                c.csrf = "private-token-value"
+                with self.assertLogs("velikie_opisi_mcp.client", "WARNING") as logs:
+                    with self.assertRaises(SessionExpired) as caught:
+                        c.request("ajax", post=True)
+                self.assertEqual(raw_id in str(caught.exception), expected)
+                self.assertEqual(raw_id in logs.output[0], expected)
+                self.assertIn("sent_csrf_header=True", logs.output[0])
+                self.assertNotIn("private-token-value", logs.output[0])
+
     def test_login_preserves_known_refusals_and_hides_unexpected_server_text(self):
         for error, expected, error_type in [
             ("Сессия истекла. Переподключитесь.", "Сессия истекла. Переподключитесь.", SessionExpired),

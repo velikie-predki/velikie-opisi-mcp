@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -102,10 +103,17 @@ class Client:
                 sent_cookie = any(part.strip().startswith("VOMCPSESSID=")
                                   for part in response.request.headers.get("Cookie", "").split(";"))
                 replacement_cookie = any(cookie.name == "VOMCPSESSID" for cookie in response.cookies.jar)
+                request_id = response.headers.get("X-VO-CSRF-Request-ID", "")
+                if not re.fullmatch(r"[0-9a-f]{16}", request_id):
+                    request_id = ""
                 logging.getLogger(__name__).warning(
-                    "VO rejected CSRF for %s (sent_session_cookie=%s, received_session_cookie=%s)",
-                    action, sent_cookie, replacement_cookie)
-                raise SessionExpired("Сессия истекла. Переподключитесь.")
+                    "VO rejected CSRF for %s (sent_session_cookie=%s, received_session_cookie=%s, "
+                    "sent_csrf_header=%s, request_id=%s)",
+                    action, sent_cookie, replacement_cookie, bool(response.request.headers.get("X-VO-CSRF")),
+                    request_id or "-",
+                )
+                detail = f" Код запроса: {request_id}." if request_id else ""
+                raise SessionExpired("Сессия истекла. Переподключитесь." + detail)
             if key is not None and action == "login":
                 if response.status_code == 403 and isinstance(message, str) and message in LOGIN_REFUSALS:
                     raise ApiError(message)
