@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from contextlib import ExitStack
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -261,8 +262,15 @@ class Client:
         return send()
 
     def upload(self, oper: str, params: dict, path: str, field: str) -> dict:
-        source = Path(path).expanduser().resolve(strict=True)
-        if not source.is_file():
-            raise ApiError("A regular local file is required")
-        with source.open("rb") as stream:
-            return self.ajax(oper, params, files=[(field + "[]", (source.name, stream, "application/octet-stream"))])
+        return self.upload_files(oper, params, [Path(path)], field)
+
+    def upload_files(self, oper: str, params: dict, paths: list[Path], field: str) -> dict:
+        with ExitStack() as streams:
+            files = []
+            for path in paths:
+                source = path.expanduser().resolve(strict=True)
+                if not source.is_file():
+                    raise ApiError("A regular local file is required")
+                stream = streams.enter_context(source.open("rb"))
+                files.append((field + "[]", (source.name, stream, "application/octet-stream")))
+            return self.ajax(oper, params, files=files)

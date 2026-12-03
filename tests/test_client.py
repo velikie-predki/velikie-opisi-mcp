@@ -507,7 +507,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
         c = self.make(handle)
         c.csrf, c.authenticated = "fixture", True
-        with tempfile.TemporaryDirectory() as directory, patch.object(server, "client", c):
+        with (tempfile.TemporaryDirectory() as directory, patch.object(server, "client", c),
+              patch.object(server, "UPLOAD_BATCH_FILES", 1)):
             paths = []
             for index in range(3):
                 path = Path(directory) / f"page-{index}.jpg"
@@ -516,6 +517,124 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ToolError, r"processId=78979.*1 из 3.*индекс запроса: 1.*Сессия истекла"):
                 server.upload_images(214078, 0, paths)
         self.assertEqual(actions, ["uploadInit", "upload", "upload"])
+
+    def test_batched_upload_keeps_per_file_ids_and_separate_pdf_receipt(self):
+        names = ["a.jpg", "b.png", "c.tif", "book.pdf", "d.jpeg", "e.gif"]
+        bodies = [bytes([index]) for index in range(len(names))]
+        batches = []
+        originals = []
+        calls = []
+
+        def handle(req):
+            params = req.url.params
+            if params["api_action"] == "session":
+                return httpx.Response(200, json={"csrf": "x", "authenticated": True,
+                    "user_id": 20, "can_enter_closed": True})
+            if params["oper"] == "crudFiles":
+                calls.append("verify")
+                return httpx.Response(200, json={"table": originals, "totalCount": len(originals)})
+            action = params["action"]
+            calls.append(action)
+            if action == "uploadInit":
+                self.assertEqual(params["totalFiles"], str(len(names)))
+                return httpx.Response(200, json={"processId": 9})
+            self.assertEqual(params["processId"], "9")
+            if action == "uploadFinish":
+                return httpx.Response(200, json={"success": True})
+            indices = json.loads(params["uploadIdxArr"])
+            batches.append(indices)
+            positions = [req.content.index(f'filename="{names[index]}"'.encode()) for index in indices]
+            self.assertEqual(positions, sorted(positions))
+            self.assertEqual(req.content.count(b'name="docUpload[]"'), len(indices))
+            if indices == [3]:
+                return httpx.Response(200, json={"filesSuccessful": 1, "lastInsertId": 81, "pdfProcessIds": [81]})
+            for index in indices:
+                originals.append({"id": 100 + 2 * index, "processId": 9, "did": 7, "dtype": 0,
+                    "creationUID": 20, "uploadIdx": index, "originalName": names[index], "originalSize": 1,
+                    "origSha256": hashlib.sha256(bodies[index]).hexdigest()})
+            return httpx.Response(200, json={"filesSuccessful": len(indices), "filesFailed": 0,
+                "lastInsertId": originals[-1]["id"]})
+
+        c = self.make(handle)
+        c.csrf, c.authenticated = "x", True
+        with (tempfile.TemporaryDirectory() as directory, patch.object(server, "client", c),
+              patch.object(server, "UPLOAD_BATCH_BYTES", 2)):
+            paths = []
+            for name, body in zip(names, bodies):
+                path = Path(directory) / name
+                path.write_bytes(body)
+                paths.append(str(path))
+            result = server.upload_images(7, 0, paths)
+
+        self.assertEqual(batches, [[0, 1], [2], [3], [4, 5]])
+        self.assertEqual(calls, ["uploadInit", "upload", "upload", "upload", "upload", "verify", "uploadFinish"])
+        self.assertEqual(result["processId"], 9)
+        self.assertEqual(result["finish"], {"success": True})
+        self.assertEqual([row["filesSuccessful"] for row in result["uploads"]], [1] * len(names))
+        self.assertEqual([row["lastInsertId"] for row in result["uploads"]], [100, 102, 104, 81, 108, 110])
+        self.assertEqual(result["uploads"][3]["pdfProcessIds"], [81])
+
+    def test_partial_multipart_stops_then_resume_sends_only_missing_indices(self):
+        for response_lost in (False, True):
+            with self.subTest(response_lost=response_lost):
+                self._exercise_partial_multipart(response_lost)
+
+    def _exercise_partial_multipart(self, response_lost):
+        sent = []
+        originals = set()
+        finished = None
+
+        def handle(req):
+            nonlocal finished
+            params = req.url.params
+            if params["api_action"] == "session":
+                return httpx.Response(200, json={"csrf": "x", "authenticated": True,
+                    "user_id": 20, "can_enter_closed": True})
+            if params["oper"] == "crudFiles":
+                rows = [{"id": 100 + i, "processId": 9, "did": 7, "dtype": 0, "creationUID": 20,
+                    "uploadIdx": i, "originalName": f"page{i}.jpg", "originalSize": 1,
+                    "origSha256": hashlib.sha256(bytes([i])).hexdigest()} for i in sorted(originals)]
+                return httpx.Response(200, json={"table": rows, "totalCount": len(rows)})
+            action = params["action"]
+            if action == "uploadInit":
+                return httpx.Response(200, json={"processId": 9})
+            self.assertEqual(params["processId"], "9")
+            if action == "processGetStatus":
+                return httpx.Response(200, json={"process": {"id": 9, "did": 7, "dtype": 0,
+                    "creationUID": 20, "ptype": 0, "unitsTotal": 3, "finishedDT": finished}})
+            if action == "uploadFinish":
+                self.assertEqual(originals, {0, 1, 2})
+                self.assertIsNone(finished)
+                finished = "done"
+                return httpx.Response(200, json={"success": True})
+            indices = json.loads(params["uploadIdxArr"])
+            sent.append(indices)
+            if len(sent) == 1:
+                originals.add(1)
+                if response_lost:
+                    raise httpx.ReadTimeout("lost", request=req)
+                return httpx.Response(200, json={"filesSuccessful": 1, "filesFailed": 2})
+            self.assertEqual(indices, [0, 2])
+            self.assertNotIn(b'filename="page1.jpg"', req.content)
+            originals.update(indices)
+            return httpx.Response(200, json={"filesSuccessful": len(indices)})
+
+        c = self.make(handle)
+        c.csrf, c.authenticated = "x", True
+        with tempfile.TemporaryDirectory() as directory, patch.object(server, "client", c):
+            paths = []
+            for i in range(3):
+                path = Path(directory) / f"page{i}.jpg"
+                path.write_bytes(bytes([i]))
+                paths.append(str(path))
+            with self.assertRaisesRegex(ToolError, r"processId=9.*1 из 3.*\[0, 1, 2\]"):
+                server.upload_images(7, 0, paths)
+            self.assertEqual(sent, [[0, 1, 2]])
+            self.assertIsNone(finished)
+            result = server.resume_upload_images(7, 0, 9, paths, finish=True)
+
+        self.assertEqual(sent, [[0, 1, 2], [0, 2]])
+        self.assertEqual(result, {"processId": 9, "uploaded_indices": [0, 2], "verified_files": 3, "finished": True})
 
     def test_resume_upload_checks_identity_and_hash_before_sending_only_missing(self):
         def exercise(*, owner=10014, mismatch=False):

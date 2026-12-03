@@ -4,6 +4,7 @@ import json
 import logging
 import tempfile
 from asyncio import sleep, to_thread
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from html.parser import HTMLParser
@@ -840,49 +841,156 @@ def set_inventory_status(inventory_id: int, status: Literal[0, 1, 2, 3, -1, -2])
     return api().ajax("invManage", {"action": "setStatus", "iid": inventory_id, "invStatus": status})
 
 
+UPLOAD_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".jxl", ".avif", ".gif", ".png", ".tif", ".tiff", ".heic"}
+UPLOAD_BATCH_FILES = 8
+UPLOAD_BATCH_BYTES = 16 * 1024 * 1024
+
+
+def _upload_sources(paths: list[str]) -> list[Path]:
+    try:
+        sources = [Path(path).expanduser().resolve(strict=True) for path in paths]
+    except OSError:
+        raise ToolError("Каждый элемент paths должен быть существующим локальным файлом.") from None
+    if not sources or any(not source.is_file() for source in sources):
+        raise ToolError("Передайте непустой paths со списком существующих локальных файлов.")
+    return sources
+
+
+def _upload_batches(sources: list[Path], indices: Iterable[int]) -> list[list[int]]:
+    batches = []
+    batch: list[int] = []
+    size = 0
+    for index in indices:
+        source = sources[index]
+        image = source.suffix.lower() in UPLOAD_IMAGE_EXTENSIONS
+        length = source.stat().st_size
+        if batch and (not image or len(batch) == UPLOAD_BATCH_FILES or size + length > UPLOAD_BATCH_BYTES):
+            batches.append(batch)
+            batch, size = [], 0
+        # PDF and DjVu create their own conversion process and keep their original receipt.
+        if image:
+            batch.append(index)
+            size += length
+        else:
+            batches.append([index])
+    if batch:
+        batches.append(batch)
+    return batches
+
+
+def _upload_fingerprints(sources: list[Path], indices: Iterable[int]) -> dict[int, tuple[str, int, str]]:
+    expected = {}
+    for index in indices:
+        source = sources[index]
+        with source.open("rb") as stream:
+            expected[index] = (source.name, source.stat().st_size, hashlib.file_digest(stream, "sha256").hexdigest())
+    return expected
+
+
+def _upload_batch(connection: Client, process: dict, sources: list[Path], indices: list[int]) -> dict:
+    result = connection.upload_files("docManage", {**process, "action": "upload", "uploadIdxArr": json.dumps(indices)},
+                                     [sources[index] for index in indices], "docUpload")
+    if result.get("filesSuccessful") != len(indices):
+        raise ApiError("ВО не подтвердил приём всех файлов пакета.")
+    return result
+
+
+def _reconcile_upload_failure(connection: Client, target: dict, process_id: int, uid: int,
+                              expected: dict[int, tuple[str, int, str]], indices: list[int],
+                              error: ApiError | OSError) -> set[int]:
+    if not expected or isinstance(error, (SessionExpired, OSError)):
+        return set()
+    try:
+        originals = _verified_upload_indices(connection, target, process_id, uid, expected)
+    except (ApiError, ToolError):
+        return set()
+    return originals.keys() & set(indices)
+
+
 @app.tool(annotations=WRITE)
 def upload_images(target_id: int, target_type: Literal[0, 1], paths: list[str]) -> dict:
     """Загрузить локальные изображения/PDF штатным загрузчиком (0=опись,1=документ).
-    Возвращает processId; для обработки вызовите process_images. Ошибочные загрузки автоматически не повторяются.
+    Изображения отправляются пакетами. Возвращает processId, квитанции в порядке paths и результат uploadFinish.
+    При сбое сохраните processId и исходный paths для resume_upload_images.
     """
-    if not paths:
-        raise ToolError("paths must not be empty")
-    for path in paths:
-        if not Path(path).expanduser().is_file():
-            raise ToolError("Each path must be an existing local file")
-    params = {"did": target_id, "dtype": target_type}
+    sources = _upload_sources(paths)
+    connection = api()
+    target = {"did": target_id, "dtype": target_type}
+    expected = {}
+    uid = 0
     try:
-        start = api().ajax("docManage", {**params, "action": "uploadInit", "totalFiles": len(paths), "trackUploadFinish": 1})
+        batches = _upload_batches(sources, range(len(sources)))
+        if any(len(batch) > 1 for batch in batches):
+            expected = _upload_fingerprints(sources, (i for i, source in enumerate(sources)
+                if source.suffix.lower() in UPLOAD_IMAGE_EXTENSIONS))
+            connection.ready()
+            state = connection.session()
+            if not state.get("can_enter_closed") or not state.get("user_id"):
+                raise ToolError("Для пакетной загрузки войдите в закрытую часть ВО.")
+            uid = int(state["user_id"])
+    except OSError:
+        raise ToolError("Не удалось прочитать исходные файлы до начала загрузки.") from None
+    except ApiError as error:
+        raise ToolError(f"Не удалось подтвердить сессию ВО. Загрузка не начата. {error}") from None
+    try:
+        start = connection.ajax("docManage", {**target, "action": "uploadInit",
+            "totalFiles": len(sources), "trackUploadFinish": 1})
     except ApiError as error:
         raise ToolError(f"Не получен ID процесса загрузки (uploadInit). {error}") from None
-    process_id = start["processId"]
+    try:
+        process_id = int(start["processId"])
+    except (KeyError, TypeError, ValueError):
+        raise ToolError("ВО не вернул ID процесса загрузки (uploadInit).") from None
+    process = {**target, "processId": process_id}
     uploaded = []
-    try:
-        for index, path in enumerate(paths):
-            result = api().upload("docManage", {**params, "action": "upload", "processId": process_id,
-                "uploadIdxArr": json.dumps([index])}, path, "docUpload")
+    for batch in batches:
+        try:
+            result = _upload_batch(connection, process, sources, batch)
+        except (ApiError, OSError) as error:
+            checked = _reconcile_upload_failure(connection, target, process_id, uid, expected, batch, error)
+            detail = str(error) if isinstance(error, ApiError) else "Не удалось открыть исходный файл."
+            raise ToolError(f"Загрузка остановилась. processId={process_id}, "
+                f"подтверждено файлов: {len(uploaded) + len(checked)} из {len(sources)}, "
+                f"индекс запроса: {batch[0]} (с нуля), индексы пакета: {batch}. {detail} "
+                "Сверьте оригиналы этого процесса перед продолжением.") from None
+        if len(batch) == 1:
             uploaded.append(result)
-    except ApiError as error:
-        raise ToolError(f"Загрузка остановилась. processId={process_id}, подтверждено файлов: {len(uploaded)} из {len(paths)}, "
-                        f"индекс запроса: {index} (с нуля). {error} Сверьте оригиналы этого процесса перед продолжением.") from None
+        else:
+            uploaded.extend({**result, "filesSuccessful": 1} for _ in batch)
+
+    if expected:
+        try:
+            originals = _verified_upload_indices(connection, target, process_id, uid, expected)
+            if originals.keys() != expected.keys():
+                raise ToolError(f"Подтверждено {len(originals)} из {len(expected)} оригиналов.")
+        except (ApiError, ToolError) as error:
+            raise ToolError(f"processId={process_id}. Сверка загрузки не завершена. {error}") from None
+        for index, file_id in originals.items():
+            uploaded[index]["lastInsertId"] = file_id
+
     try:
-        finish = api().ajax("docManage", {**params, "action": "uploadFinish", "processId": process_id})
+        finish = connection.ajax("docManage", {**process, "action": "uploadFinish"})
     except ApiError as error:
         raise ToolError(f"Загрузка файлов подтверждена, завершение процесса (uploadFinish) не подтверждено. "
                         f"processId={process_id}. {error} Проверьте image_process_status.") from None
-    return {"processId": process_id, "uploads": uploaded, "finish": finish}
+    return {"processId": start["processId"], "uploads": uploaded, "finish": finish}
 
 
 def _verified_upload_indices(connection: Client, target: dict, process_id: int, uid: int,
-                             expected: list[tuple[str, int, str]]) -> set[int]:
-    verified = set()
+                             expected: dict[int, tuple[str, int, str]]) -> dict[int, int]:
+    verified = {}
     offset = 0
     total = None
     last_id = 0
     while True:
         result = connection.ajax("crudFiles", {**target, "type": 0, "jid": -1, "crud": "r", "start": offset, "limit": 500})
-        rows = result["table"]
-        current_total = int(result["totalCount"])
+        try:
+            rows = result["table"]
+            current_total = int(result["totalCount"])
+        except (KeyError, TypeError, ValueError):
+            raise ToolError("ВО не вернул список оригиналов для сверки.") from None
+        if not isinstance(rows, list):
+            raise ToolError("ВО не вернул список оригиналов для сверки.")
         if (total is not None and current_total != total) or offset + len(rows) > current_total or (not rows and offset < current_total):
             raise ToolError("Список оригиналов изменился во время сверки. Перечитайте процесс.")
         total = current_total
@@ -894,14 +1002,14 @@ def _verified_upload_indices(connection: Client, target: dict, process_id: int, 
             if int(row.get("processId") or 0) != process_id:
                 continue
             index = row.get("uploadIdx")
-            if index is None or not 0 <= int(index) < len(expected):
+            if index is None or int(index) not in expected:
                 raise ToolError("В процессе найден оригинал с неожиданным индексом.")
             index = int(index)
             fingerprint = (row["originalName"], int(row["originalSize"]), (row.get("origSha256") or "").lower())
             if (index in verified or int(row["did"]) != target["did"] or int(row["dtype"]) != target["dtype"]
                     or int(row["creationUID"]) != uid or fingerprint != expected[index]):
                 raise ToolError(f"Оригинал с индексом {index} не совпадает с исходным списком или владельцем процесса.")
-            verified.add(index)
+            verified[index] = file_id
         offset += len(rows)
         if offset == total:
             return verified
@@ -932,26 +1040,23 @@ def resume_upload_images(target_id: Annotated[int, Field(strict=True, gt=0)], ta
         if not paths or int(current["unitsTotal"]) != len(paths):
             raise ToolError("Передайте полный список исходных файлов в первоначальном порядке.")
 
-        sources = [Path(path).expanduser() for path in paths]
-        expected = []
-        for source in sources:
-            if source.suffix.lower() not in {".jpg", ".jpeg", ".jxl", ".avif", ".gif", ".png", ".tif", ".tiff", ".heic"}:
-                raise ToolError("Продолжение поддерживает только файлы изображений.")
-            if not source.is_file():
-                raise ToolError("Каждый элемент paths должен быть существующим локальным файлом.")
-            with source.open("rb") as stream:
-                expected.append((source.name, source.stat().st_size, hashlib.file_digest(stream, "sha256").hexdigest()))
+        sources = _upload_sources(paths)
+        if any(source.suffix.lower() not in UPLOAD_IMAGE_EXTENSIONS for source in sources):
+            raise ToolError("Продолжение поддерживает только файлы изображений.")
+        expected = _upload_fingerprints(sources, range(len(sources)))
 
         existing = _verified_upload_indices(connection, target, process_id, uid, expected)
         uploaded = []
-        for index in sorted(set(range(len(sources))) - existing):
+        for batch in _upload_batches(sources, sorted(expected.keys() - existing.keys())):
             try:
-                connection.upload("docManage", {**process, "action": "upload", "uploadIdxArr": json.dumps([index])},
-                                  str(sources[index]), "docUpload")
+                _upload_batch(connection, process, sources, batch)
             except (ApiError, OSError) as error:
+                checked = _reconcile_upload_failure(connection, target, process_id, uid, expected, batch, error)
                 detail = str(error) if isinstance(error, ApiError) else "Не удалось открыть исходный файл."
-                raise ToolError(f"processId={process_id}, индекс {index} не подтверждён. {detail} Сверьте оригиналы процесса.") from None
-            uploaded.append(index)
+                raise ToolError(f"processId={process_id}, подтверждено файлов: "
+                    f"{len(existing) + len(uploaded) + len(checked)} из {len(sources)}, индексы пакета: {batch}. "
+                    f"{detail} Сверьте оригиналы процесса.") from None
+            uploaded.extend(batch)
         verified = _verified_upload_indices(connection, target, process_id, uid, expected) if uploaded else existing
         if len(verified) != len(sources):
             raise ToolError(f"processId={process_id}: подтверждено {len(verified)} из {len(sources)} оригиналов.")
