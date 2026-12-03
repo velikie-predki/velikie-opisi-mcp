@@ -5,10 +5,11 @@ import logging
 import os
 import re
 from contextlib import ExitStack
+from http.cookiejar import CookieJar
 from pathlib import Path
 from threading import RLock
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -34,6 +35,15 @@ LOGIN_REFUSALS = {
 }
 
 
+class _SessionCookies(CookieJar):
+    """Only session operations may change cookies alongside the CSRF token."""
+
+    def extract_cookies(self, response, request) -> None:
+        action = parse_qs(urlsplit(request.get_full_url()).query).get("api_action")
+        if action in (["session"], ["login"], ["logout"], ["inventory_recognition"]):
+            super().extract_cookies(response, request)
+
+
 class Client:
     """One stdio process owns one isolated website session, kept only in memory."""
 
@@ -45,7 +55,7 @@ class Client:
             raise ValueError("VO_URL must be a site URL without credentials, query or fragment")
         if parsed.scheme != "https" and not (parsed.scheme == "http" and local):
             raise ValueError("VO_URL requires HTTPS (HTTP is allowed only on localhost)")
-        self.http = httpx.Client(base_url=base + "/", timeout=httpx.Timeout(120, connect=15),
+        self.http = httpx.Client(base_url=base + "/", timeout=httpx.Timeout(120, connect=15), cookies=_SessionCookies(),
             follow_redirects=False, trust_env=False, transport=transport,
             headers={"User-Agent": "VelikieOpisiMCP/0.1.0", "Accept": "application/json"})
         self.csrf: str | None = None
@@ -76,12 +86,16 @@ class Client:
     def request(self, action: str, *, params: dict | None = None, data: Any = None,
                 body: Any = None, files: Any = None, post: bool = False, key: str | None = None) -> dict:
         query = self.params({"api_action": action, **(params or {})})
-        headers = {"X-VO-CSRF": self.csrf or ""} if post else {}
-        if key is not None:
-            headers["X-VO-API-Key"] = key
         try:
-            response = self.http.request("POST" if post else "GET", "vp_api.php", params=query,
-                data=data, json=body, files=files, headers=headers)
+            # Build the outgoing Cookie and CSRF headers from one session state.
+            # Ordinary requests release the lock before I/O, so batch reads stay parallel.
+            with self._ready_lock:
+                headers = {"X-VO-CSRF": self.csrf or ""} if post else {}
+                if key is not None:
+                    headers["X-VO-API-Key"] = key
+                request = self.http.build_request("POST" if post else "GET", "vp_api.php", params=query,
+                    data=data, json=body, files=files, headers=headers)
+            response = self.http.send(request)
         except httpx.HTTPError as exc:
             raise ConnectionFailed("VO connection failed; the operation was not retried. Check its state before repeating.") from exc
         if action == "inventory_recognition" and response.status_code in (408, 502, 503, 504):
@@ -128,14 +142,18 @@ class Client:
         return result
 
     def session(self) -> dict:
-        result = self.request("session")
-        csrf = result.pop("csrf", None)
-        if csrf != self.csrf or bool(result.get("authenticated")) != self.authenticated:
-            self.preset_cache.clear()
-        self.csrf = csrf
-        self.authenticated = bool(result.get("authenticated"))
-        self.build = {k: result[k] for k in ("sysBuild", "sysBuildSub") if k in result}
-        return result
+        with self._ready_lock:
+            result = self.request("session")
+            csrf = result.pop("csrf", None)
+            authenticated = bool(result.get("authenticated"))
+            if self.authenticated and not authenticated:
+                logging.getLogger(__name__).warning("VO session changed from authenticated to anonymous")
+            if csrf != self.csrf or authenticated != self.authenticated:
+                self.preset_cache.clear()
+            self.csrf = csrf
+            self.authenticated = authenticated
+            self.build = {k: result[k] for k in ("sysBuild", "sysBuildSub") if k in result}
+            return result
 
     def ready(self) -> None:
         with self._ready_lock:
@@ -161,29 +179,30 @@ class Client:
             self.build = {k: result[k] for k in ("sysBuild", "sysBuildSub") if k in result}
             return result
 
-    def ensure_authenticated(self) -> None:
+    def ensure_authenticated(self) -> dict:
         """Check the server session before starting a new operation with side effects."""
         with self._ready_lock:
             reconnect = self.authenticated or self.auto_login
-            self.session()
+            state = self.session()
             if not self.authenticated and reconnect and os.environ.get("VO_API_KEY"):
-                self.login()
+                state = self.login()
             if not self.authenticated:
                 raise ApiError("Войдите в ВО по ключу MCP.")
             if not self.csrf:
                 raise ApiError("ВО не вернул токен сессии.")
+            return state
 
     def logout(self) -> dict:
-        self.preset_cache.clear()
-        self.auto_login = False
-        self.session()
-        result = self.request("logout", post=True)
-        self.http.cookies.clear()
-        self.csrf = None
-        self.authenticated = False
-        self.auto_login = False
-        result.pop("csrf", None)
-        return result
+        with self._ready_lock:
+            self.preset_cache.clear()
+            self.auto_login = False
+            self.session()
+            result = self.request("logout", post=True)
+            self.http.cookies.clear()
+            self.csrf = None
+            self.authenticated = False
+            result.pop("csrf", None)
+            return result
 
     def read(self, action: str, **params: Any) -> dict:
         self.ready()
@@ -249,16 +268,18 @@ class Client:
         if oper == "presetManage":
             action = values.get("action")
             if action in {"save", "delete", "copy", "import"}:
-                return self.preset_cache.mutate(send)
+                with self._ready_lock:
+                    return self.preset_cache.mutate(send)
             named_read = (action == "list"
                 or (action == "export" and not values.get("fromDocument") and values.get("srcTitle"))
                 or (action == "load" and values.get("cat") == 2 and values.get("type", 0) == 0))
             if named_read and no_body:
                 # Even a cached preset must not outlive a rotated login key.
-                if not self.session().get("can_enter_closed", False):
-                    raise ApiError("Login or closed-area access expired")
-                key = json.dumps(values, sort_keys=True, ensure_ascii=True)
-                return self.preset_cache.read(key, send, required_preset)
+                with self._ready_lock:
+                    if not self.session().get("can_enter_closed", False):
+                        raise ApiError("Login or closed-area access expired")
+                    key = json.dumps(values, sort_keys=True, ensure_ascii=True)
+                    return self.preset_cache.read(key, send, required_preset)
         return send()
 
     def upload(self, oper: str, params: dict, path: str, field: str) -> dict:

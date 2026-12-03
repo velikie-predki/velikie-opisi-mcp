@@ -5,7 +5,9 @@ import logging
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -436,6 +438,61 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c1.http.cookies.get("VOMCPSESSID"), "one")
         self.assertIsNone(c2.http.cookies.get("VOMCPSESSID"))
 
+    def test_late_ajax_response_cannot_overwrite_the_refreshed_session_cookie(self):
+        old_request_sent = Event()
+        release_response = Event()
+
+        def handle(req):
+            action = req.url.params["api_action"]
+            cookie = req.headers.get("Cookie", "")
+            if action == "session":
+                self.assertIn(cookie, ("VOMCPSESSID=old", "VOMCPSESSID=anonymous"))
+                return httpx.Response(200, json={"csrf": "anonymous", "authenticated": False},
+                    headers={"Set-Cookie": "VOMCPSESSID=anonymous; Path=/"})
+            if action == "login":
+                self.assertEqual(cookie, "VOMCPSESSID=anonymous")
+                self.assertEqual(req.headers["X-VO-CSRF"], "anonymous")
+                return httpx.Response(200, json={"csrf": "new", "authenticated": True},
+                    headers={"Set-Cookie": "VOMCPSESSID=new; Path=/"})
+            if req.headers["X-VO-CSRF"] == "old":
+                self.assertEqual(cookie, "VOMCPSESSID=old")
+                if req.url.params["iid"] == "1":
+                    old_request_sent.set()
+                    self.assertTrue(release_response.wait(5))
+                return httpx.Response(403, json={"error": "Сессия истекла."},
+                    headers={"Set-Cookie": "VOMCPSESSID=unmatched; Path=/"})
+            self.assertEqual(cookie, "VOMCPSESSID=new")
+            self.assertEqual(req.headers["X-VO-CSRF"], "new")
+            return httpx.Response(200, json={"table": []})
+
+        c = self.make(handle)
+        c.csrf, c.authenticated, c.auto_login = "old", True, False
+        c.http.cookies.set("VOMCPSESSID", "old", domain="example.test", path="/")
+        with patch.dict(os.environ, {"VO_API_KEY": "fixture-key"}), ThreadPoolExecutor(2) as pool:
+            slow = pool.submit(c.ajax, "crudCaseList", {"crud": "r", "iid": 1})
+            try:
+                self.assertTrue(old_request_sent.wait(5))
+                self.assertEqual(c.ajax("crudCaseList", {"crud": "r", "iid": 2}), {"table": []})
+            finally:
+                release_response.set()
+            self.assertEqual(slow.result(timeout=5), {"table": []})
+        self.assertEqual(c.http.cookies.get("VOMCPSESSID"), "new")
+
+    def test_explicit_logout_disables_authentication_recovery(self):
+        events = []
+
+        def handle(req):
+            action = req.url.params["api_action"]
+            events.append(action)
+            return httpx.Response(200, json={"csrf": "fixture", "authenticated": False})
+
+        c = self.make(handle)
+        with patch.dict(os.environ, {"VO_API_KEY": "fixture-key"}):
+            c.logout()
+            with self.assertRaises(ApiError):
+                c.ensure_authenticated()
+        self.assertEqual(events, ["session", "logout", "session"])
+
     def test_server_error_and_partial_upload_are_errors(self):
         for payload in [{"success": False, "errors": ["denied"]}, {"success": True, "filesFailed": 1, "errors": ["bad file"]}]:
             c = self.make(lambda req, p=payload: httpx.Response(200, json=p))
@@ -637,9 +694,11 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"processId": 9, "uploaded_indices": [0, 2], "verified_files": 3, "finished": True})
 
     def test_resume_upload_checks_identity_and_hash_before_sending_only_missing(self):
-        def exercise(*, owner=10014, mismatch=False):
+        def exercise(*, owner=10014, mismatch=False, expired=False):
             sent = []
             finished = None
+            logged_in = not expired
+            relogins = []
 
             def original(index):
                 digest = hashlib.sha256(bytes([index])).hexdigest()
@@ -648,10 +707,15 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                     "origSha256": "0" * 64 if mismatch and index == 0 else digest}
 
             def handle(req):
-                nonlocal finished
+                nonlocal finished, logged_in
                 p = req.url.params
                 if p["api_action"] == "session":
-                    return httpx.Response(200, json={"result": {"csrf": "x", "authenticated": True,
+                    return httpx.Response(200, json={"result": {"csrf": "x", "authenticated": logged_in,
+                        "user_id": 10014 if logged_in else None, "can_enter_closed": logged_in}})
+                if p["api_action"] == "login":
+                    relogins.append(p["api_action"])
+                    logged_in = True
+                    return httpx.Response(200, json={"result": {"csrf": "y", "authenticated": True,
                         "user_id": 10014, "can_enter_closed": True}})
                 self.assertEqual(p["did"], "7")
                 if p["oper"] == "crudFiles":
@@ -673,7 +737,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
             c = self.make(handle)
             c.csrf, c.authenticated = "x", True
-            with tempfile.TemporaryDirectory() as directory, patch.object(server, "client", c):
+            with (tempfile.TemporaryDirectory() as directory, patch.object(server, "client", c),
+                  patch.dict(os.environ, {"VO_API_KEY": "fixture-key"})):
                 paths = []
                 for index in range(3):
                     path = Path(directory) / f"page{index}.jpg"
@@ -692,10 +757,12 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(receipt["uploaded_indices"], [])
                     self.assertTrue(receipt["finished"])
                     self.assertEqual(sent, [1])
+                self.assertEqual(relogins, ["login"] if expired else [])
 
         exercise()
         exercise(owner=42)
         exercise(mismatch=True)
+        exercise(expired=True)
 
     def test_search_parser_handles_escaped_text_and_links(self):
         parser = server.SearchRows()

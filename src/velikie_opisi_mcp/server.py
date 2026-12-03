@@ -923,8 +923,7 @@ def upload_images(target_id: int, target_type: Literal[0, 1], paths: list[str]) 
         if any(len(batch) > 1 for batch in batches):
             expected = _upload_fingerprints(sources, (i for i, source in enumerate(sources)
                 if source.suffix.lower() in UPLOAD_IMAGE_EXTENSIONS))
-            connection.ready()
-            state = connection.session()
+            state = connection.ensure_authenticated()
             if not state.get("can_enter_closed") or not state.get("user_id"):
                 raise ToolError("Для пакетной загрузки войдите в закрытую часть ВО.")
             uid = int(state["user_id"])
@@ -1028,8 +1027,7 @@ def resume_upload_images(target_id: Annotated[int, Field(strict=True, gt=0)], ta
     process = {**target, "processId": process_id}
     upload_status = {**process, "action": "processGetStatus", "processType": 0}
     try:
-        connection.ready()
-        state = connection.session()
+        state = connection.ensure_authenticated()
         if not state.get("can_enter_closed") or not state.get("user_id"):
             raise ToolError("Для продолжения загрузки войдите с тем же ключом ВО.")
         uid = int(state["user_id"])
