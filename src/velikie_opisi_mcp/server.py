@@ -1110,7 +1110,11 @@ def hide_images(target_id: int, target_type: Literal[0, 1], image_ids: list[int]
 @app.tool(annotations=WRITE)
 def import_preview(project_id: int, target_type: Literal[0, 1], target_id: int = -1,
                    path: str | None = None, text: str | None = None, options: dict[str, Any] | None = None) -> dict:
-    """Предпросмотр импорта описи/документа через docImport/upload. Передайте локальный xlsx/docx или text.
+    """Предпросмотр импорта описи/документа через docImport/upload.
+    Передайте path к файлу XLSX/DOCX или обычный текст в text. MCP сам кодирует текст для сайта.
+    Для text задайте options.textFormat по формату сайта (0 по умолчанию): 0 и 1 — «номер - заголовок»
+    с числовыми датами без или с «г», 2 — «номер. заголовок» с датами и листажем, 3 — строки
+    «номер; делопроизводственный номер; заголовок; даты». Для TSV и произвольных колонок используйте XLSX.
     Сохраните id предпросмотра (ditid) из ответа для import_apply. options — параметры формы импорта сайта.
     Если ответ потерян, проверьте сохранённые предпросмотры через get_import_previews.
     """
@@ -1118,13 +1122,15 @@ def import_preview(project_id: int, target_type: Literal[0, 1], target_id: int =
         raise ToolError("Передайте либо path, либо text.")
     params = {**(options or {}), "pid": project_id, "did": target_id, "dtype": target_type, "action": "upload"}
     try:
-        if path:
-            suffix = path.rsplit(".", 1)[-1].lower()
-            if suffix not in {"xlsx", "docx"}:
-                raise ToolError("Ожидается файл xlsx или docx.")
-            return api().upload("docImport", {**params, "uploadMode": suffix}, path, "docImport")
-        return api().ajax("docImport", params, data={"uploadMode": "textToTable", "textData": text,
-            "textFormat": (options or {}).get("textFormat", 0)})
+        if text is not None:
+            text_format = params.pop("textFormat", 0)
+            encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            return api().ajax("docImport", params, data={"uploadMode": "textToTable",
+                "textData": encoded, "textFormat": text_format})
+        suffix = path.rsplit(".", 1)[-1].lower()
+        if suffix not in {"xlsx", "docx"}:
+            raise ToolError("Ожидается файл xlsx или docx.")
+        return api().upload("docImport", {**params, "uploadMode": suffix}, path, "docImport")
     except ConnectionFailed:
         raise ToolError("Связь с ВО прервалась. Предпросмотр мог сохраниться. Проверьте get_import_previews "
                         "для той же цели перед повторной загрузкой.") from None

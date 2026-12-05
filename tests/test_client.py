@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -9,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs
 
 import httpx
 from mcp.server.mcpserver.exceptions import ToolError
@@ -778,6 +780,32 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("colCfg", requests[0].url.params)
         self.assertIn(b"loadToDocumentWithConfig", requests[0].content)
         self.assertIn(b"colCfg", requests[0].content)
+
+    def test_import_preview_encodes_utf8_text_in_the_form(self):
+        texts = [
+            ("7а - Переписка об открытии школы. 1901–1902, 12\r\n8 - Опись имущества.", {}, "0"),
+            ("7а; 14; Переписка об открытии школы; 1901–1902", {"textFormat": 3}, "3"),
+        ]
+        for text, options, format_id in texts:
+            with self.subTest(format_id=format_id):
+                def handle(req):
+                    self.assertEqual(req.url.params["oper"], "docImport")
+                    self.assertEqual(req.url.params["action"], "upload")
+                    self.assertEqual(req.url.params["did"], "7")
+                    self.assertNotIn("textData", req.url.params)
+                    self.assertNotIn("textFormat", req.url.params)
+                    form = parse_qs(req.content.decode("ascii"))
+                    self.assertEqual(form["uploadMode"], ["textToTable"])
+                    self.assertEqual(form["textFormat"], [format_id])
+                    decoded = base64.b64decode(form["textData"][0], validate=True)
+                    self.assertEqual(decoded.decode("utf-8"), text)
+                    return httpx.Response(200, json={"data": {"ditid": 19, "data": [["7а", "Переписка"]]}})
+
+                c = self.make(handle)
+                c.csrf, c.authenticated = "x", True
+                with patch.object(server, "client", c):
+                    preview = server.import_preview(4, 0, 7, text=text, options=options)
+                self.assertEqual(preview["data"]["data"], [["7а", "Переписка"]])
 
     def test_uncertain_import_preview_can_read_saved_matrix_without_resubmitting(self):
         requests = []
