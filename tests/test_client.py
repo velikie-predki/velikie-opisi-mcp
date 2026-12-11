@@ -781,6 +781,30 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"loadToDocumentWithConfig", requests[0].content)
         self.assertIn(b"colCfg", requests[0].content)
 
+    def test_update_ai_recognition_result_preserves_explicit_root_and_revision(self):
+        requests = []
+        revision = "a" * 64
+
+        def handle(req):
+            requests.append(req)
+            return httpx.Response(200, json={"result": {"recognition_id": 17, "revision": "b" * 64, "changed": True}})
+
+        c = self.make(handle)
+        c.csrf, c.authenticated = "fixture", True
+        with patch.object(server, "client", c):
+            receipt = server.update_ai_recognition_result(17, revision, [
+                server.RecognitionResultEdit(image_id=25, row_index=0, parent=None),
+                server.RecognitionResultEdit(image_id=25, row_index=1, fields={"col1": "Исправление"}),
+            ])
+        self.assertTrue(receipt["changed"])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].url.params["api_action"], "recognition_result_update")
+        self.assertEqual(requests[0].headers["X-VO-CSRF"], "fixture")
+        self.assertEqual(json.loads(requests[0].content), {"recognition_id": 17, "revision": revision, "edits": [
+            {"image_id": 25, "row_index": 0, "parent": None},
+            {"image_id": 25, "row_index": 1, "fields": {"col1": "Исправление"}},
+        ]})
+
     def test_import_preview_encodes_utf8_text_in_the_form(self):
         texts = [
             ("7а - Переписка об открытии школы. 1901–1902, 12\r\n8 - Опись имущества.", {}, "0"),

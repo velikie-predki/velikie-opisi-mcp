@@ -579,7 +579,8 @@ def list_ai_recognitions(object_id: Annotated[int, Field(gt=0)] | None = None,
 @app.tool(annotations=READ)
 def get_ai_recognition(recognition_id: Annotated[int, Field(gt=0)]) -> dict:
     """Карточка запуска ИИ: статус, время последней проверки, количество листов и строк,
-    полнота результата и число неудачных запросов. Доступ автору запуска и isAdmin.
+    полнота результата и число неудачных запросов. Администратор проекта также видит
+    завершённые запуски распознавания записей своего документа.
     Для экспорта Родотеки используйте историю и получение результата с source=rod.
     """
     return _read_recognition("aiRecognition", {"action": "detail", "id": recognition_id})
@@ -590,11 +591,44 @@ def get_ai_recognition_result(recognition_id: Annotated[int, Field(gt=0)], sourc
                               limit: Annotated[int, Field(ge=1, le=100)] = 20,
                               offset: Annotated[int, Field(ge=0)] = 0) -> dict:
     """Разобранный результат по листам: image_id и распознанные строки (ИИ) или текст (Родотека).
-    Передайте id и src из истории. Права те же, что при скачивании результата на сайте.
+    Передайте id и src из истории. Администратору проекта для готового слоя записей
+    документа также возвращается revision для update_ai_recognition_result.
     next_offset продолжает выборку листов, null означает конец.
     """
     return _read_recognition("aiRecognition", {"action": "resultjson", "id": recognition_id,
         "src": source, "start": offset, "limit": limit})
+
+
+class RecognitionResultEdit(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    image_id: Annotated[int, Field(strict=True, gt=0)]
+    row_index: Annotated[int, Field(strict=True, ge=0)]
+    fields: dict[str, str | None] | None = None
+    parent: tuple[Annotated[int, Field(strict=True, gt=0)], Annotated[int, Field(strict=True, ge=0)]] | None = None
+
+
+@app.tool(annotations=WRITE)
+def update_ai_recognition_result(recognition_id: Annotated[int, Field(strict=True, gt=0)],
+                                 revision: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")],
+                                 edits: Annotated[list[RecognitionResultEdit], Field(min_length=1, max_length=500)]) -> dict:
+    """Исправить готовый OCR-слой записей документа с правами администратора проекта.
+    Возьмите revision из get_ai_recognition_result. row_index — позиция строки в sheets[].rows с нуля.
+    fields содержит только изменяемые colN, null очищает поле. Для дерева parent задаёт
+    [image_id, row_index] родителя, явный null делает строку корневой. Пропущенный parent сохраняет связь.
+    Сохраняется слой распознавания. Записи, ранее перенесённые в задание или опубликованные, не обновляются.
+    """
+    connection = api()
+    try:
+        connection.ready()
+        return connection.request("recognition_result_update", post=True, body={
+            "recognition_id": recognition_id, "revision": revision,
+            "edits": [edit.model_dump(mode="json", exclude_unset=True) for edit in edits],
+        })
+    except ConnectionFailed:
+        raise ToolError("Ответ о сохранении слоя потерян. Проверьте текущую ревизию и строки перед повтором.") from None
+    except ApiError as error:
+        raise ToolError(str(error)) from None
 
 
 @app.tool(annotations=READ)
