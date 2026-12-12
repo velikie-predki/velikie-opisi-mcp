@@ -20,3 +20,10 @@ velikie-opisi-antigravity-usage = "velikie_opisi_mcp.antigravity_usage:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.data-files]
+"share/velikie-opisi-mcp/skills/recognize-inventory" = ["skills/recognize-inventory/SKILL.md"]
+"share/velikie-opisi-mcp/skills/codex/recognize-inventory" = ["skills/codex/recognize-inventory/SKILL.md"]
+"share/velikie-opisi-mcp/skills/claude/recognize-inventory" = ["skills/claude/recognize-inventory/SKILL.md"]
+"share/velikie-opisi-mcp/skills/velikie-opisi-scans" = ["skills/velikie-opisi-scans/SKILL.md"]
+"share/velikie-opisi-mcp/skills/velikie-opisi-scans/references" = ["skills/velikie-opisi-scans/references/site-operations.md"]

@@ -6,13 +6,29 @@ import os
 import sys
 import tempfile
 import tomllib
+from importlib import metadata
 from pathlib import Path
 
 from .credentials import DEFAULT_URL, CredentialStoreUnavailable, prompt_for_key, site_url
 
+from .scan_skill import SCAN_SKILL, scan_skill_edits
+
+PACKAGE = "velikie-opisi-mcp"
 SERVER = "velikie-opisi-public"
 SERVER_NAMES = (SERVER, "velikie-opisi-public-prod")
 CLIENTS = ("antigravity", "codex", "claude")
+
+
+def asset(relative: str) -> str:
+    source = Path(__file__).resolve().parents[2] / "skills" / relative
+    if source.is_file():
+        return source.read_text(encoding="utf-8")
+    distribution = metadata.distribution(PACKAGE)
+    suffix = f"share/{PACKAGE}/skills/{relative}"
+    for file in distribution.files or ():
+        if file.as_posix().endswith(suffix):
+            return distribution.locate_file(file).read_text(encoding="utf-8")
+    raise FileNotFoundError(suffix)
 
 
 def read_json(path: Path) -> dict:
@@ -68,17 +84,37 @@ def configuration(home: Path, executable: Path, clients: tuple[str, ...], url: s
     python = str(executable)
     server = {"command": python, "args": ["-m", "velikie_opisi_mcp.server"], "env": {"VO_URL": url}}
     if "antigravity" in clients:
-        config = home / ".gemini" / "config" / "mcp_config.json"
+        profile = home / ".gemini" / "config"
+        config = profile / "mcp_config.json"
         edits[config] = json_server(config, server)
+        relative = "recognize-inventory/SKILL.md"
+        edits[profile / "skills" / relative] = asset(relative).encode("utf-8")
+        edits.update(scan_skill_edits(profile / "skills" / SCAN_SKILL, asset))
     if "codex" in clients:
         profile = Path(os.environ.get("CODEX_HOME") or home / ".codex").expanduser()
         config = profile / "config.toml"
         edits[config] = codex_server(config, python, url)
+        relative = "recognize-inventory/SKILL.md"
+        legacy = profile / "skills" / relative
+        destination = legacy if legacy.is_file() else home / ".agents" / "skills" / relative
+        edits[destination] = asset(f"codex/{relative}").encode("utf-8")
+        legacy_scan = profile / "skills" / SCAN_SKILL
+        scan_dest = (
+            legacy_scan if (legacy_scan / "SKILL.md").is_file()
+            else home / ".agents" / "skills" / SCAN_SKILL
+        )
+        edits.update(scan_skill_edits(scan_dest, asset))
     if "claude" in clients:
         override = os.environ.get("CLAUDE_CONFIG_DIR")
-        config = (Path(override).expanduser() if override else home) / ".claude.json"
+        profile = Path(override).expanduser() if override else home / ".claude"
+        config = (profile if override else home) / ".claude.json"
         edits[config] = json_server(config, {"type": "stdio", **server})
-    return {path: data for path, data in edits.items() if data is not None}
+        relative = "recognize-inventory/SKILL.md"
+        edits[profile / "skills" / relative] = asset(f"claude/{relative}").encode("utf-8")
+        edits.update(scan_skill_edits(profile / "skills" / SCAN_SKILL, asset))
+    return {path: data for path, data in edits.items() if data is not None and (
+        not path.is_file() or path.read_bytes() != data
+    )}
 
 
 def replace_file(path: Path, data: bytes) -> None:
