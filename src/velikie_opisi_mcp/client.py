@@ -5,6 +5,7 @@ import logging
 import os
 import re
 from contextlib import ExitStack
+from functools import cached_property
 from http.cookiejar import CookieJar
 from pathlib import Path
 from threading import RLock
@@ -13,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from .credentials import DEFAULT_URL, saved_key, site_url
 from .preset_cache import PresetCache
 
 
@@ -48,14 +50,8 @@ class Client:
     """One stdio process owns one isolated website session, kept only in memory."""
 
     def __init__(self, base_url: str | None = None, transport: httpx.BaseTransport | None = None):
-        base = (base_url or os.environ.get("VO_URL", "https://inv.velikie.org")).rstrip("/")
-        parsed = urlsplit(base)
-        local = parsed.hostname in {"localhost", "127.0.0.1", "::1"} or (parsed.hostname or "").endswith(".localhost")
-        if parsed.username or parsed.password or parsed.query or parsed.fragment or not parsed.hostname:
-            raise ValueError("VO_URL must be a site URL without credentials, query or fragment")
-        if parsed.scheme != "https" and not (parsed.scheme == "http" and local):
-            raise ValueError("VO_URL requires HTTPS (HTTP is allowed only on localhost)")
-        self.http = httpx.Client(base_url=base + "/", timeout=httpx.Timeout(120, connect=15), cookies=_SessionCookies(),
+        self.site = site_url(base_url or os.environ.get("VO_URL", DEFAULT_URL))
+        self.http = httpx.Client(base_url=self.site + "/", timeout=httpx.Timeout(120, connect=15), cookies=_SessionCookies(),
             follow_redirects=False, trust_env=False, transport=transport,
             headers={"User-Agent": "VelikieOpisiMCP/0.1.0", "Accept": "application/json"})
         self.csrf: str | None = None
@@ -64,6 +60,15 @@ class Client:
         self.auto_login = True
         self.preset_cache = PresetCache()
         self._ready_lock = RLock()
+
+    @cached_property
+    def _saved_key(self) -> str | None:
+        return saved_key(self.site)
+
+    def _api_key(self) -> str | None:
+        if "VO_API_KEY" in os.environ:
+            return os.environ["VO_API_KEY"]
+        return self._saved_key
 
     def close(self) -> None:
         self.preset_cache.clear()
@@ -159,15 +164,15 @@ class Client:
         with self._ready_lock:
             if not self.csrf:
                 self.session()
-            if self.auto_login and os.environ.get("VO_API_KEY"):
+            if self.auto_login and self._api_key():
                 self.auto_login = False
                 self.login()
 
     def login(self) -> dict:
         with self._ready_lock:
-            key = os.environ.get("VO_API_KEY", "")
+            key = self._api_key()
             if not key:
-                raise ApiError("Configure VO_API_KEY in the MCP server environment")
+                raise ApiError("Сохраните ключ через установщик ВО или задайте VO_API_KEY в окружении MCP.")
             self.preset_cache.clear()
             state = self.session()
             self.auto_login = False
@@ -184,7 +189,7 @@ class Client:
         with self._ready_lock:
             reconnect = self.authenticated or self.auto_login
             state = self.session()
-            if not self.authenticated and reconnect and os.environ.get("VO_API_KEY"):
+            if not self.authenticated and reconnect and self._api_key():
                 state = self.login()
             if not self.authenticated:
                 raise ApiError("Войдите в ВО по ключу MCP.")
@@ -210,7 +215,7 @@ class Client:
 
     def inventory_recognition(self, body: dict) -> dict:
         with self._ready_lock:
-            key = os.environ.get("VO_API_KEY") if self.auto_login or self.authenticated else None
+            key = self._api_key() if self.auto_login or self.authenticated else None
             if self.authenticated and self.csrf:
                 try:
                     return self.request("inventory_recognition", body=body, post=True)
@@ -218,7 +223,7 @@ class Client:
                     if not key:
                         raise
             elif not key:
-                raise ApiError("Для распознавания настройте VO_API_KEY в окружении MCP или войдите по ключу.")
+                raise ApiError("Для распознавания сохраните ключ MCP через установщик ВО или задайте VO_API_KEY.")
 
             result = self.request("inventory_recognition", body=body, post=True, key=key)
             session = result.pop("mcp_session", None)
