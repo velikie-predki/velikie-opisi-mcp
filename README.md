@@ -235,6 +235,16 @@ Antigravity, которую определяет хук. MCP прочитает 
 расхода используйте [пример хука](skills/codex/hooks.json). Укажите в его команде Python из
 того же окружения, где установлен пакет.
 
+### Подготовка сканов к набору
+
+[Скилл `velikie-opisi-scans`](skills/velikie-opisi-scans/SKILL.md) помогает загружать и настраивать
+сканы архивных описей для ручного набора. Он работает с файлами и ссылками пользователя
+и с открытыми публикациями архивов и других сайтов.
+
+Для Codex скопируйте папку [`skills/velikie-opisi-scans`](skills/velikie-opisi-scans/) целиком
+в каталог скиллов рабочего пространства (`.agents/skills/`), затем вызовите `$velikie-opisi-scans`.
+Для изменений на ВО используйте настроенный MCP и учётную запись с нужными правами.
+
 ### Просмотр образов описи
 
 `view_inventory_images(inventory_id, image_ids=None, positions=None, size="thumbnail")`
