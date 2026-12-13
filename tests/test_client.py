@@ -15,9 +15,15 @@ from urllib.parse import parse_qs
 import httpx
 from mcp.server.mcpserver.exceptions import ToolError
 
-from velikie_opisi_mcp.client import ApiError, Client, SessionExpired
+from velikie_opisi_mcp.client import ApiError, Client, ConnectionFailed, SessionExpired
 from velikie_opisi_mcp import server
 logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+class InterruptedBody(httpx.SyncByteStream):
+    def __iter__(self):
+        yield b'{"result":'
+        raise httpx.ReadTimeout("response body interrupted after headers")
 
 
 class ClientTests(unittest.IsolatedAsyncioTestCase):
@@ -140,7 +146,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
                 c = self.make(handle)
                 c.auto_login = False
-                c.http.cookies.set("VOMCPSESSID", "fixture-old")
+                c.cookies.set("VOMCPSESSID", "fixture-old")
                 with patch.object(server, "client", c):
                     if scenario == "csrf":
                         with self.assertLogs("velikie_opisi_mcp.client", "WARNING") as logs:
@@ -648,8 +654,66 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         c1 = self.make(lambda req: httpx.Response(200, json={"result": {"csrf": "x"}}, headers={"set-cookie": "VOMCPSESSID=one; Path=/"}))
         c2 = self.make(lambda req: httpx.Response(200, json={"result": {"csrf": "y"}}))
         c1.session(); c2.session()
-        self.assertEqual(c1.http.cookies.get("VOMCPSESSID"), "one")
-        self.assertIsNone(c2.http.cookies.get("VOMCPSESSID"))
+        self.assertEqual(c1.cookies.get("VOMCPSESSID"), "one")
+        self.assertIsNone(c2.cookies.get("VOMCPSESSID"))
+
+    def test_session_pair_is_replaced_only_after_a_valid_response(self):
+        def headers(cookie):
+            return {"Set-Cookie": f"VOMCPSESSID={cookie}; Path=/"}
+
+        responses = iter([
+            httpx.Response(200, json={"csrf": "old-token", "authenticated": False}, headers=headers("old")),
+            httpx.Response(200, stream=InterruptedBody(), headers=headers("interrupted")),
+            httpx.Response(200, text="not JSON", headers=headers("malformed")),
+            httpx.Response(200, json={"authenticated": True}, headers=headers("no-token")),
+            httpx.Response(200, json={"csrf": "new-token", "authenticated": True}, headers=headers("new")),
+        ])
+        sent_pairs = []
+
+        def handle(req):
+            if req.url.params["api_action"] == "session":
+                return next(responses)
+            sent_pairs.append((req.headers.get("Cookie"), req.headers.get("X-VO-CSRF")))
+            return httpx.Response(200, json={"success": True})
+
+        c = self.make(handle)
+        c.session()
+        for expected_error in (ConnectionFailed, ApiError, ApiError):
+            with self.assertRaises(expected_error):
+                c.session()
+            self.assertFalse(c.authenticated)
+            c.request("ajax", post=True)
+            self.assertEqual(sent_pairs[-1], ("VOMCPSESSID=old", "old-token"))
+        self.assertEqual(c.session(), {"authenticated": True})
+        c.request("ajax", post=True)
+        self.assertEqual(sent_pairs[-1], ("VOMCPSESSID=new", "new-token"))
+
+    def test_interrupted_session_changing_post_is_not_retried(self):
+        for action in ("login", "logout", "inventory_recognition"):
+            with self.subTest(action=action):
+                seen = []
+
+                def handle(req):
+                    requested = req.url.params["api_action"]
+                    seen.append(requested)
+                    if requested == "session":
+                        return httpx.Response(200, json={"csrf": "old-token", "authenticated": action == "logout"},
+                                              headers={"Set-Cookie": "VOMCPSESSID=old; Path=/"})
+                    self.assertEqual(req.headers["Cookie"], "VOMCPSESSID=old")
+                    self.assertEqual(req.headers["X-VO-CSRF"], "old-token")
+                    if requested == "ajax":
+                        return httpx.Response(200, json={"success": True})
+                    return httpx.Response(200, stream=InterruptedBody(), headers={"Set-Cookie": "VOMCPSESSID=new; Path=/"})
+
+                c = self.make(handle)
+                c.session()
+                with patch.dict(os.environ, {"VO_API_KEY": "fixture-key"}), self.assertRaises(ConnectionFailed):
+                    if action == "inventory_recognition":
+                        c.inventory_recognition({"action": "submit"})
+                    else:
+                        getattr(c, action)()
+                self.assertEqual(seen.count(action), 1)
+                c.request("ajax", post=True)
 
     def test_late_ajax_response_cannot_overwrite_the_refreshed_session_cookie(self):
         old_request_sent = Event()
@@ -680,7 +744,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
         c = self.make(handle)
         c.csrf, c.authenticated, c.auto_login = "old", True, False
-        c.http.cookies.set("VOMCPSESSID", "old", domain="example.test", path="/")
+        c.cookies.set("VOMCPSESSID", "old", domain="example.test", path="/")
         with patch.dict(os.environ, {"VO_API_KEY": "fixture-key"}), ThreadPoolExecutor(2) as pool:
             slow = pool.submit(c.ajax, "crudCaseList", {"crud": "r", "iid": 1})
             try:
@@ -689,7 +753,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release_response.set()
             self.assertEqual(slow.result(timeout=5), {"table": []})
-        self.assertEqual(c.http.cookies.get("VOMCPSESSID"), "new")
+        self.assertEqual(c.cookies.get("VOMCPSESSID"), "new")
 
     def test_explicit_logout_disables_authentication_recovery(self):
         events = []

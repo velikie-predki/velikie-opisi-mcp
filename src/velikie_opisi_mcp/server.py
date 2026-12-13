@@ -241,7 +241,7 @@ def set_view_options(show_unverified: bool = True, show_empty: bool = True, only
         "vpInvHideDropped": hide_dropped_cases, "vpInvTranslationOnly": translation_only,
         "vpMergeMainBase": merge_main_base}
     for key, value in values.items():
-        api().http.cookies.set(key, "1" if value else "0")
+        api().cookies.set(key, "1" if value else "0")
     api().preset_cache.clear()
     return values
 

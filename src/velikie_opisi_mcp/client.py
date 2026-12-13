@@ -10,7 +10,6 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 from threading import RLock
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -44,13 +43,11 @@ CSRF_REASONS = {
 }
 
 
-class _SessionCookies(CookieJar):
-    """Only session operations may change cookies alongside the CSRF token."""
+class _NoAutomaticCookies(CookieJar):
+    """HTTPX sees Set-Cookie headers before reading the response body."""
 
     def extract_cookies(self, response, request) -> None:
-        action = parse_qs(urlsplit(request.get_full_url()).query).get("api_action")
-        if action in (["session"], ["login"], ["logout"], ["inventory_recognition"]):
-            super().extract_cookies(response, request)
+        pass
 
 
 class Client:
@@ -58,9 +55,10 @@ class Client:
 
     def __init__(self, base_url: str | None = None, transport: httpx.BaseTransport | None = None):
         self.site = site_url(base_url or os.environ.get("VO_URL", DEFAULT_URL))
-        self.http = httpx.Client(base_url=self.site + "/", timeout=httpx.Timeout(120, connect=15), cookies=_SessionCookies(),
+        self.http = httpx.Client(base_url=self.site + "/", timeout=httpx.Timeout(120, connect=15), cookies=_NoAutomaticCookies(),
             follow_redirects=False, trust_env=False, transport=transport,
             headers={"User-Agent": "VelikieOpisiMCP/0.1.0", "Accept": "application/json"})
+        self.cookies = httpx.Cookies()
         self.csrf: str | None = None
         self.authenticated = False
         self.build: dict[str, Any] = {}
@@ -107,6 +105,7 @@ class Client:
                     headers["X-VO-API-Key"] = key
                 request = self.http.build_request("POST" if post else "GET", "vp_api.php", params=query,
                     data=data, json=body, files=files, headers=headers)
+                self.cookies.set_cookie_header(request)
             response = self.http.send(request)
         except httpx.HTTPError as exc:
             raise ConnectionFailed("VO connection failed; the operation was not retried. Check its state before repeating.") from exc
@@ -154,22 +153,34 @@ class Client:
         if int(result.get("filesFailed", 0) or 0) > 0:
             raise ApiError("Some files failed; inspect the upload process before repeating: " + str(result.get("errors", []))[:1500])
         if action in {"session", "login", "logout"}:
-            return {k: result[k] for k in ("csrf", "authenticated", "trusted", "user_id", "can_enter_closed", "sysBuild", "sysBuildSub") if k in result}
+            if action != "logout":
+                self._accept_session(response, result)
+            return {k: result[k] for k in ("authenticated", "trusted", "user_id", "can_enter_closed", "sysBuild", "sysBuildSub") if k in result}
+        if action == "inventory_recognition" and key is not None:
+            session = result.pop("mcp_session", None)
+            if not isinstance(session, dict) or session.get("authenticated") is not True:
+                raise ApiError("VO did not establish an MCP recognition session")
+            self._accept_session(response, session)
         return result
 
-    def session(self) -> dict:
+    def _accept_session(self, response: httpx.Response, result: dict) -> None:
+        csrf = result.get("csrf")
+        if not isinstance(csrf, str) or not csrf:
+            raise ApiError("ВО не вернул токен сессии.")
+        authenticated = bool(result.get("authenticated"))
         with self._ready_lock:
-            result = self.request("session")
-            csrf = result.pop("csrf", None)
-            authenticated = bool(result.get("authenticated"))
             if self.authenticated and not authenticated:
                 logging.getLogger(__name__).warning("VO session changed from authenticated to anonymous")
             if csrf != self.csrf or authenticated != self.authenticated:
                 self.preset_cache.clear()
+            self.cookies.extract_cookies(response)
             self.csrf = csrf
             self.authenticated = authenticated
             self.build = {k: result[k] for k in ("sysBuild", "sysBuildSub") if k in result}
-            return result
+
+    def session(self) -> dict:
+        with self._ready_lock:
+            return self.request("session")
 
     def ready(self) -> None:
         with self._ready_lock:
@@ -189,11 +200,7 @@ class Client:
             self.auto_login = False
             if self.authenticated:
                 return state
-            result = self.request("login", post=True, key=key)
-            self.csrf = result.pop("csrf", None)
-            self.authenticated = bool(result.get("authenticated"))
-            self.build = {k: result[k] for k in ("sysBuild", "sysBuildSub") if k in result}
-            return result
+            return self.request("login", post=True, key=key)
 
     def ensure_authenticated(self) -> dict:
         """Check the server session before starting a new operation with side effects."""
@@ -204,8 +211,6 @@ class Client:
                 state = self.login()
             if not self.authenticated:
                 raise ApiError("Войдите в ВО по ключу MCP.")
-            if not self.csrf:
-                raise ApiError("ВО не вернул токен сессии.")
             return state
 
     def logout(self) -> dict:
@@ -214,10 +219,9 @@ class Client:
             self.auto_login = False
             self.session()
             result = self.request("logout", post=True)
-            self.http.cookies.clear()
+            self.cookies.clear()
             self.csrf = None
             self.authenticated = False
-            result.pop("csrf", None)
             return result
 
     def read(self, action: str, **params: Any) -> dict:
@@ -237,17 +241,8 @@ class Client:
                 raise ApiError("Для распознавания сохраните ключ MCP через установщик ВО или задайте VO_API_KEY.")
 
             result = self.request("inventory_recognition", body=body, post=True, key=key)
-            session = result.pop("mcp_session", None)
-            if not isinstance(session, dict) or session.get("authenticated") is not True:
-                raise ApiError("VO did not establish an MCP recognition session")
-            csrf = session.get("csrf")
-            if not isinstance(csrf, str) or not csrf:
-                raise ApiError("VO did not establish an MCP recognition session")
             self.preset_cache.clear()
-            self.csrf = csrf
-            self.authenticated = True
             self.auto_login = False
-            self.build = {k: session[k] for k in ("sysBuild", "sysBuildSub") if k in session}
             return result
 
     def ajax(self, oper: str, params: dict | None = None, *, rows: list[dict] | None = None,
