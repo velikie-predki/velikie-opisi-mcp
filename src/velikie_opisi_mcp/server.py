@@ -1366,7 +1366,10 @@ def resume_upload_images(target_id: Annotated[int, Field(strict=True, gt=0)], ta
 @app.tool(annotations=WRITE)
 def process_images(target_id: int, target_type: Literal[0, 1], options: dict[str, Any]) -> dict:
     """Запустить обработку образов через docManage/resizeInit. options — параметры штатной обработки:
-    uploadProcessId, размеры, поворот, обрезка и т.п. Ответ содержит processId для image_process_status.
+    uploadProcessId, размеры, поворот, обрезка и т.п. При splitSpread=1 развороты делятся.
+    skipLeftInSpread по умолчанию 0: сохраняются обе половины. Значение 1 оставляет только правую
+    половину, поэтому задавайте его только при явном указании пропустить все левые половины.
+    Ответ содержит processId для image_process_status.
     """
     connection = api()
     try:
@@ -1375,7 +1378,8 @@ def process_images(target_id: int, target_type: Literal[0, 1], options: dict[str
         raise ToolError(f"Не удалось подтвердить сессию ВО. Запрос на обработку не отправлен. {error}") from None
 
     try:
-        return connection.ajax("docManage", {**options, "did": target_id, "dtype": target_type, "action": "resizeInit"})
+        resize_options = {"skipLeftInSpread": 0, **options, "did": target_id, "dtype": target_type, "action": "resizeInit"}
+        return connection.ajax("docManage", resize_options)
     except SessionExpired as error:
         raise ToolError(f"{error} ВО отклонил запрос до запуска обработки.") from None
     except ConnectionFailed:

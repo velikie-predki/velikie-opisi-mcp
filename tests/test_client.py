@@ -76,6 +76,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json={"authenticated": True, "csrf": "fresh", "sysBuild": 118})
             self.assertEqual(req.url.params["action"], "resizeInit")
             self.assertEqual(req.url.params["uploadProcessId"], "88")
+            self.assertEqual(req.url.params["skipLeftInSpread"], "0")
             self.assertEqual(req.headers["X-VO-CSRF"], "fresh")
             return httpx.Response(200, json={"processId": 99})
 
@@ -84,6 +85,29 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"VO_API_KEY": "fixture"}), patch.object(server, "client", c):
             self.assertEqual(server.process_images(42, 0, {"uploadProcessId": 88}), {"processId": 99})
         self.assertEqual(seen, ["session", "session", "login", "ajax"])
+
+    def test_process_images_preserves_explicit_skip_left(self):
+        for skip_left in (0, 1):
+            with self.subTest(skip_left=skip_left):
+                seen = []
+
+                def handle(req):
+                    api_action = req.url.params["api_action"]
+                    if api_action == "session":
+                        return httpx.Response(200, json={"authenticated": True, "csrf": "fresh"})
+                    self.assertEqual(req.url.params["action"], "resizeInit")
+                    self.assertEqual(req.url.params["splitSpread"], "1")
+                    seen.append(req.url.params["skipLeftInSpread"])
+                    return httpx.Response(200, json={"processId": 99})
+
+                c = self.make(handle)
+                c.auto_login = False
+                with patch.object(server, "client", c):
+                    self.assertEqual(
+                        server.process_images(42, 1, {"splitSpread": 1, "skipLeftInSpread": skip_left}),
+                        {"processId": 99},
+                    )
+                self.assertEqual(seen, [str(skip_left)])
 
     def test_process_images_does_not_send_resize_without_csrf(self):
         seen = []
