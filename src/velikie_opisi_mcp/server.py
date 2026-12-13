@@ -878,6 +878,71 @@ def create_document(project_id: int, title: str, kind: Literal["table", "text", 
     return api().ajax("crudDocumentList", {"pid": project_id, "crud": "c"}, rows=[row])
 
 
+DocumentCaseId = Annotated[int, Field(strict=True, gt=0)]
+CipherPart = Annotated[str, Field(min_length=1, max_length=255)]
+
+
+class DocumentCaseCipher(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    archive: CipherPart
+    fund: CipherPart
+    inventory: CipherPart
+    case: CipherPart
+    chapter: CipherPart | None = None
+
+
+def _document_case_ajax(document_id: int, crud: str, params: dict | None = None,
+                        rows: list[dict] | None = None) -> dict:
+    try:
+        return api().ajax("crudDocumentCase", {"did": document_id, "crud": crud, **(params or {})}, rows=rows)
+    except ApiError as error:
+        raise ToolError(str(error)) from None
+
+
+@app.tool(annotations=READ)
+def list_document_case_links(document_id: DocumentCaseId, limit: Annotated[int, Field(ge=1, le=500)] = 100,
+                             offset: Annotated[int, Field(ge=0)] = 0) -> dict:
+    """Активные привязки документа к архивным шифрам. Требуются права куратора проекта.
+    id в строке — ID привязки для отвязки, cid — ID архивного дела. next_offset продолжает выборку.
+    """
+    result = _document_case_ajax(document_id, "r", {"start": offset, "limit": limit})
+    total = int(result["totalCount"])
+    return {"items": result["table"], "total": total, "offset": offset, "limit": limit,
+            "next_offset": offset + limit if offset + limit < total else None}
+
+
+@app.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+def link_document_case(document_id: DocumentCaseId, case_id: DocumentCaseId | None = None,
+                       cipher: DocumentCaseCipher | None = None) -> dict:
+    """Привязать существующее архивное дело по case_id или по полному шифру cipher.
+    archive — название архива как на сайте, fund/inventory/case — номера с буквами и томом по необходимости.
+    chapter — раздел дела при необходимости. Если связь уже есть, вернётся её ID и changed=false.
+    """
+    if (case_id is None) == (cipher is None):
+        raise ToolError("Укажите или case_id, или cipher.")
+    if cipher is not None:
+        row = {"archive": cipher.archive, "fundNumFull": cipher.fund, "invNumFull": cipher.inventory,
+               "caseNumFull": cipher.case}
+        if cipher.chapter is not None:
+            row["chapter"] = cipher.chapter
+    else:
+        row = {"cid": case_id}
+    result = _document_case_ajax(document_id, "c", rows=[row])
+    return {"document_id": document_id, "link_id": result["table"][0]["id"],
+            "case_id": result["table"][0]["cid"], "changed": result["changed"]}
+
+
+@app.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True))
+def unlink_document_case(document_id: DocumentCaseId, link_id: DocumentCaseId) -> dict:
+    """Снять привязку по её ID в указанном документе. Само архивное дело сохраняется.
+    При повторной отвязке той же связи вернётся changed=false.
+    """
+    result = _document_case_ajax(document_id, "d", rows=[{"id": link_id}])
+    return {"document_id": document_id, "link_id": link_id,
+            "case_id": result["table"][0]["cid"], "changed": result["changed"]}
+
+
 @app.tool(annotations=IMPORT)
 def configure_fields(target_id: int, target_type: Literal[0, 1], action: Literal["create", "update", "delete"],
                      rows: list[dict], data_type_id: int | None = None) -> dict:
