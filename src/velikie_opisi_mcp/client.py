@@ -258,7 +258,8 @@ class Client:
         crud_read = oper.startswith("crud") and values.get("crud") == "r" and not values.get("action")
         document_export = (oper == "presetManage" and values.get("action") == "export"
                            and values.get("fromDocument") in (1, "1"))
-        if oper == "find" or (no_body and (crud_read or document_export)):
+        process_read = (oper, values.get("action")) in (("docManage", "processGetStatus"), ("docImport", "readPreviews"))
+        if oper == "find" or (no_body and (crud_read or document_export or process_read)):
             # A CSRF refusal is issued before AJAX dispatch. Refresh and replay only reads.
             csrf, authenticated = self.csrf, self.authenticated
             try:
@@ -267,8 +268,10 @@ class Client:
                 with self._ready_lock:
                     if csrf == self.csrf:
                         self.session()
-                    if authenticated and not self.authenticated:
-                        self.login()
+                        if authenticated and not self.authenticated:
+                            self.login()
+                    elif authenticated and not self.authenticated:
+                        raise
                 return send()
         if oper == "presetManage":
             action = values.get("action")

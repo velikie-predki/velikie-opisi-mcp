@@ -462,6 +462,11 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             ("find", {}, ["ajax", "session", "ajax"]),
             ("crudFundList", {"crud": "r"}, ["ajax", "session", "ajax"]),
             ("crudFundList", {"crud": "u"}, ["ajax"]),
+            ("docManage", {"action": "processGetStatus"}, ["ajax", "session", "ajax"]),
+            ("docImport", {"action": "readPreviews"}, ["ajax", "session", "ajax"]),
+            ("docManage", {"action": "resizeInit"}, ["ajax"]),
+            ("docImport", {"action": "upload"}, ["ajax"]),
+            ("docImport", {"action": "loadToDocument"}, ["ajax"]),
         ]:
             calls = []
             def handle(req):
@@ -475,6 +480,42 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ApiError):
                 c.ajax(operation, params)
             self.assertEqual(calls, expected)
+
+    def test_image_status_recovers_authentication_before_retry(self):
+        calls = []
+
+        def handle(req):
+            action = req.url.params["api_action"]
+            calls.append(action)
+            if action == "session":
+                return httpx.Response(200, json={"csrf": "anonymous", "authenticated": False})
+            if action == "login":
+                return httpx.Response(200, json={"csrf": "authenticated", "authenticated": True})
+            self.assertEqual(req.url.params["action"], "processGetStatus")
+            if req.headers["X-VO-CSRF"] == "stale":
+                return httpx.Response(403, json={"error": "Сессия истекла."})
+            self.assertEqual(req.headers["X-VO-CSRF"], "authenticated")
+            return httpx.Response(200, json={"process": {"id": 99}})
+
+        c = self.make(handle)
+        c.csrf, c.authenticated, c.auto_login = "stale", True, False
+        with patch.dict(os.environ, {"VO_API_KEY": "fixture-key"}), patch.object(server, "client", c):
+            self.assertEqual(server.image_process_status(42, 0, 99), {"process": {"id": 99}})
+        self.assertEqual(calls, ["ajax", "session", "session", "login", "ajax"])
+
+    def test_status_recovery_does_not_restore_a_session_logged_out_during_the_request(self):
+        calls = []
+
+        def handle(req):
+            calls.append(req.url.params["api_action"])
+            c.csrf, c.authenticated = None, False
+            return httpx.Response(403, json={"error": "Сессия истекла."})
+
+        c = self.make(handle)
+        c.csrf, c.authenticated, c.auto_login = "stale", True, False
+        with self.assertRaises(SessionExpired):
+            c.ajax("docManage", {"action": "processGetStatus"})
+        self.assertEqual(calls, ["ajax"])
 
     def test_admin_list_refreshes_session_and_uses_current_build(self):
         calls = []
