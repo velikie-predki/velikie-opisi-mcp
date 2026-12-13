@@ -564,7 +564,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(expected=expected):
                 def handle(req):
                     return httpx.Response(403, json={"error": "Сессия истекла. Переподключитесь."},
-                                          headers={"X-VO-CSRF-Request-ID": raw_id})
+                                          headers={"X-VO-CSRF-Request-ID": raw_id,
+                                                   "X-VO-CSRF-Reason": "session_changed" if expected else "private-reason"})
 
                 c = self.make(handle)
                 c.csrf = "private-token-value"
@@ -573,6 +574,10 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                         c.request("ajax", post=True)
                 self.assertEqual(raw_id in str(caught.exception), expected)
                 self.assertEqual(raw_id in logs.output[0], expected)
+                self.assertEqual("ВО открыл другую сессию." in str(caught.exception), expected)
+                self.assertEqual("reason=session_changed" in logs.output[0], expected)
+                self.assertNotIn("private-reason", str(caught.exception))
+                self.assertNotIn("private-reason", logs.output[0])
                 self.assertIn("sent_csrf_header=True", logs.output[0])
                 self.assertNotIn("private-token-value", logs.output[0])
 

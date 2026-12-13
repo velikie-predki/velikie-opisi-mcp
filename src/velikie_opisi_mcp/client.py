@@ -35,6 +35,13 @@ LOGIN_REFUSALS = {
     "Слишком много попыток входа. Повторите через 15 минут.",
     "Сначала завершите текущую сессию MCP.",
 }
+CSRF_REASONS = {
+    "missing_cookie": "ВО не получил cookie сессии.",
+    "session_changed": "ВО открыл другую сессию.",
+    "csrf_reissued": "ВО заново создал CSRF-токен сессии.",
+    "missing_csrf_header": "ВО не получил заголовок CSRF.",
+    "csrf_mismatch": "Переданный токен CSRF отличается от токена серверной сессии.",
+}
 
 
 class _SessionCookies(CookieJar):
@@ -126,13 +133,17 @@ class Client:
                 request_id = response.headers.get("X-VO-CSRF-Request-ID", "")
                 if not re.fullmatch(r"[0-9a-f]{16}", request_id):
                     request_id = ""
+                reason = response.headers.get("X-VO-CSRF-Reason", "")
+                diagnostic = CSRF_REASONS.get(reason)
                 logging.getLogger(__name__).warning(
                     "VO rejected CSRF for %s (sent_session_cookie=%s, received_session_cookie=%s, "
-                    "sent_csrf_header=%s, request_id=%s)",
+                    "sent_csrf_header=%s, request_id=%s, reason=%s)",
                     action, sent_cookie, replacement_cookie, bool(response.request.headers.get("X-VO-CSRF")),
-                    request_id or "-",
+                    request_id or "-", reason if diagnostic else "-",
                 )
                 detail = f" Код запроса: {request_id}." if request_id else ""
+                if diagnostic:
+                    detail += f" {diagnostic}"
                 raise SessionExpired("Сессия истекла. Переподключитесь." + detail)
             if key is not None and action == "login":
                 if response.status_code == 403 and isinstance(message, str) and message in LOGIN_REFUSALS:
