@@ -423,6 +423,19 @@ def _recognition_submission(batch_id: str | None, results: list[RecognitionSheet
 RecognitionId = Annotated[int, Field(strict=True, gt=0)]
 RecognitionSheetIds = Annotated[list[Annotated[int, Field(strict=True, gt=0)]], Field(min_length=1)]
 RecognitionBatchSize = Annotated[int, Field(strict=True, ge=1, le=MAX_RECOGNITION_TARGETS)]
+RecognitionOutputTokenBudget = Annotated[int, Field(strict=True, ge=1, le=0xffffffff)]
+DEFAULT_RECOGNITION_OUTPUT_TOKEN_BUDGET = 8192
+
+
+def _recognition_sizing(limit: int | None, batch_size: int | None, output_token_budget: int | None) -> dict:
+    if batch_size is not None and limit is not None:
+        raise ToolError("Укажите только batch_size или limit.")
+    sizing = {"limit": limit, "max_targets": MAX_RECOGNITION_TARGETS}
+    if batch_size is not None:
+        sizing["batch_size"] = batch_size
+    elif limit is None and output_token_budget is not None:
+        sizing["output_token_budget"] = output_token_budget
+    return sizing
 
 
 async def _inventory_recognition(inventory_id: int, action: str, *, dtype: int = 0, jid: int | None = None,
@@ -485,11 +498,16 @@ async def inventory_recognition_images(inventory_id: Annotated[int, Field(strict
                                  image_delivery: RecognitionImageDelivery = "inline",
                                  recognition_id: RecognitionId | None = None,
                                  sheet_ids: RecognitionSheetIds | None = None,
-                                 batch_size: RecognitionBatchSize | None = None) -> list[TextContent | ImageContent]:
-    """Получить текущую пачку нераспознанных листов с промптом и JPEG. Авторазмер — до 25
+                                 batch_size: RecognitionBatchSize | None = None,
+                                 output_token_budget: RecognitionOutputTokenBudget | None = DEFAULT_RECOGNITION_OUTPUT_TOKEN_BUDGET,
+                                 ) -> list[TextContent | ImageContent]:
+    """Получить текущую пачку нераспознанных листов с промптом и JPEG. Начальный авторазмер — до 25
     целевых листов с поправкой на плотность. limit ограничивает авторазмер. batch_size отдельно
     от limit задаёт размер новой пачки до 50 по полю batch_size_limit, в том числе при плотном тексте.
     Режим одного листа и лимит повторов ограничивают размер.
+    При автоматическом размере сервер использует выходные токены последней успешно принятой пачки.
+    output_token_budget — рабочий бюджет (8192 по умолчанию, null отключает подстройку).
+    adaptive_batch_size сообщает расчётный размер, если сервер применил подстройку.
     Следующий лист, если он есть, добавляется для контекста.
     Повторный вызов до сдачи возвращает
     ту же пачку. Распознавайте target_image_ids, context_image_id используйте только для продолжений.
@@ -500,12 +518,9 @@ async def inventory_recognition_images(inventory_id: Annotated[int, Field(strict
     prompt — штатный промпт батча для этого объекта. usage_snapshot заполняет хук Antigravity.
     Для локального Antigravity используйте image_delivery="auto". Крупная пачка возвращается путями в image_files.
     """
-    if batch_size is not None and limit is not None:
-        raise ToolError("Укажите только batch_size или limit.")
-    response = await _inventory_recognition(inventory_id, "images", dtype=dtype, jid=jid, limit=limit,
-        max_targets=MAX_RECOGNITION_TARGETS, usage_snapshot=usage_snapshot,
-        recognition_id=recognition_id, sheet_ids=sheet_ids,
-        **({"batch_size": batch_size} if batch_size is not None else {}))
+    sizing = _recognition_sizing(limit, batch_size, output_token_budget)
+    response = await _inventory_recognition(inventory_id, "images", dtype=dtype, jid=jid,
+        usage_snapshot=usage_snapshot, recognition_id=recognition_id, sheet_ids=sheet_ids, **sizing)
     return _recognition_image_content(inventory_id, response, image_delivery)
 
 
@@ -523,12 +538,16 @@ async def inventory_recognition_exchange(
     recognition_id: RecognitionId | None = None,
     sheet_ids: RecognitionSheetIds | None = None,
     batch_size: RecognitionBatchSize | None = None,
+    output_token_budget: RecognitionOutputTokenBudget | None = DEFAULT_RECOGNITION_OUTPUT_TOKEN_BUDGET,
 ) -> list[TextContent | ImageContent]:
     """Без batch_id и результатов входит по ключу VO_API_KEY при необходимости и сразу выдаёт
-    текущую пачку, полный промпт, описание описи и JPEG. Авторазмер — до 25 целевых листов
+    текущую пачку, полный промпт, описание описи и JPEG. Начальный авторазмер — до 25 целевых листов
     с поправкой на плотность. limit ограничивает авторазмер. batch_size отдельно от limit задаёт
     размер новой пачки до 50 по полю batch_size_limit, в том числе при плотном тексте.
     Режим одного листа и лимит повторов ограничивают размер.
+    В автоматическом режиме сервер подбирает размер по выходным токенам последней успешной пачки.
+    output_token_budget — рабочий бюджет (8192 по умолчанию, null отключает подстройку).
+    adaptive_batch_size сообщает расчётный размер, если сервер применил подстройку.
     inventory_id — ID описи или документа. Для документа укажите dtype=1, для задания — его jid.
     Для выбранных листов передайте recognition_id и sheet_ids из команды сайта на всех этапах.
     С batch_id и results или results_file принимает строки предыдущей пачки и отдаёт следующую пачку с JPEG
@@ -540,14 +559,11 @@ async def inventory_recognition_exchange(
     image_delivery="auto" выдаёт крупные пачки как локальные пути image_files вместо JPEG в JSON-RPC.
     При ошибке размера фрейма повторите тот же вызов с image_delivery="files".
     """
-    if batch_size is not None and limit is not None:
-        raise ToolError("Укажите только batch_size или limit.")
+    sizing = _recognition_sizing(limit, batch_size, output_token_budget)
     expected = _recognition_results_file(inventory_id, batch_id) if batch_id is not None else None
     submission = _recognition_submission(batch_id, results, results_file, expected, usage_snapshot, MAX_RECOGNITION_TARGETS)
     response = await _inventory_recognition(inventory_id, "exchange", dtype=dtype, jid=jid, batch_id=batch_id,
-        results=submission, limit=limit, max_targets=MAX_RECOGNITION_TARGETS, usage_snapshot=usage_snapshot,
-        recognition_id=recognition_id, sheet_ids=sheet_ids,
-        **({"batch_size": batch_size} if batch_size is not None else {}))
+        results=submission, usage_snapshot=usage_snapshot, recognition_id=recognition_id, sheet_ids=sheet_ids, **sizing)
     return _recognition_image_content(inventory_id, response, image_delivery)
 
 
