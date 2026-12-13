@@ -107,7 +107,7 @@ class PublicToolDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 submit = next(tool for tool in listed.tools if tool.name == "inventory_recognition_submit")
                 self.assertIn("results_file", submit.input_schema["properties"])
                 results = submit.input_schema["properties"]["results"]["anyOf"][0]
-                self.assertEqual(results["maxItems"], 50)
+                self.assertEqual(results["maxItems"], server.MAX_RECOGNITION_TARGETS)
                 sheet_type = results["items"]["$ref"].removeprefix("#/$defs/")
                 sheet = submit.input_schema["$defs"][sheet_type]
                 self.assertEqual(set(sheet["required"]), {"image_id", "text"})

@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^mcp__velikie[-_]opisi[-_]public(?:[-_]prod)?__inventory_recognition_(?:images|exchange|submit)$",
+        "matcher": "^mcp__velikie[-_]opisi[-_]public(?:[-_]prod)?__inventory_(?:recognition_(?:images|exchange|submit)|benchmark_exchange)$",
         "hooks": [
           {
             "type": "command",

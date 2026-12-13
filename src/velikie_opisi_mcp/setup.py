@@ -1,8 +1,10 @@
-"""Register the MCP in user-level client profiles."""
+"""Register the MCP, skills and usage hooks in user-level client profiles."""
 
 import argparse
 import json
 import os
+import shlex
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -79,25 +81,71 @@ def codex_server(path: Path, executable: str, url: str) -> bytes | None:
         raise ValueError(f"{path}: {exc}") from exc
 
 
+def command(executable: str, module: str, *args: str) -> str:
+    argv = [executable, "-m", f"velikie_opisi_mcp.{module}", *args]
+    return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+
+
+def skill_command(executable: str, module: str) -> str:
+    if os.name == "nt":
+        return "& '" + executable.replace("'", "''") + f"' -m velikie_opisi_mcp.{module}"
+    return command(executable, module)
+
+
+def antigravity_hooks(path: Path, executable: str) -> bytes:
+    content = read_json(path)
+    usage = command(executable, "antigravity_usage", "pre-tool-use")
+    queue = command(executable, "antigravity_queue", "hook")
+    content.setdefault("velikie-opisi-usage", {})["PreToolUse"] = [{
+        "matcher": r"^(call_mcp_tool|.*inventory_(recognition_(images|submit|exchange|empty)|benchmark_exchange))$",
+        "hooks": [{"command": usage}],
+    }]
+    queue_hooks = content.setdefault("velikie-opisi-queue", {})
+    queue_hooks["PreInvocation"] = [{"command": queue}]
+    queue_hooks["Stop"] = [{"command": queue}]
+    return json_bytes(content)
+
+
+def codex_hooks(path: Path, executable: str) -> bytes:
+    content = read_json(path)
+    pre_tool = content.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    template = json.loads(asset("codex/hooks.json"))["hooks"]["PreToolUse"][0]
+    template["hooks"][0]["command"] = command(executable, "codex_usage")
+    for group in pre_tool:
+        handlers = group["hooks"]
+        for handler in handlers[:]:
+            if any(marker in handler.get("command", "") for marker in ("codex_usage.py", "velikie_opisi_mcp.codex_usage")):
+                handlers.remove(handler)
+    pre_tool[:] = [group for group in pre_tool if group["hooks"]]
+    pre_tool.append(template)
+    return json_bytes(content)
+
+
 def configuration(home: Path, executable: Path, clients: tuple[str, ...], url: str) -> dict[Path, bytes]:
     edits = {}
     python = str(executable)
     server = {"command": python, "args": ["-m", "velikie_opisi_mcp.server"], "env": {"VO_URL": url}}
     if "antigravity" in clients:
         profile = home / ".gemini" / "config"
-        config = profile / "mcp_config.json"
-        edits[config] = json_server(config, server)
-        relative = "recognize-inventory/SKILL.md"
-        edits[profile / "skills" / relative] = asset(relative).encode("utf-8")
+        edits[profile / "mcp_config.json"] = json_server(profile / "mcp_config.json", server)
+        edits[profile / "hooks.json"] = antigravity_hooks(profile / "hooks.json", python)
+        for name, module, placeholder in (
+            ("recognize-inventory", "antigravity_queue", "velikie-opisi-antigravity-queue"),
+            ("vo_getlimits", "antigravity_usage", "velikie-opisi-antigravity-usage"),
+        ):
+            relative = f"{name}/SKILL.md"
+            content = asset(relative).replace(f"\n{placeholder} ", f"\n{skill_command(python, module)} ")
+            edits[profile / "skills" / relative] = content.encode("utf-8")
         edits.update(scan_skill_edits(profile / "skills" / SCAN_SKILL, asset))
     if "codex" in clients:
         profile = Path(os.environ.get("CODEX_HOME") or home / ".codex").expanduser()
-        config = profile / "config.toml"
-        edits[config] = codex_server(config, python, url)
-        relative = "recognize-inventory/SKILL.md"
-        legacy = profile / "skills" / relative
-        destination = legacy if legacy.is_file() else home / ".agents" / "skills" / relative
-        edits[destination] = asset(f"codex/{relative}").encode("utf-8")
+        edits[profile / "config.toml"] = codex_server(profile / "config.toml", python, url)
+        edits[profile / "hooks.json"] = codex_hooks(profile / "hooks.json", python)
+        for name in ("recognize-inventory", "vo-getlimits"):
+            relative = f"{name}/SKILL.md"
+            legacy = profile / "skills" / relative
+            destination = legacy if legacy.is_file() else home / ".agents" / "skills" / relative
+            edits[destination] = asset(f"codex/{relative}").encode("utf-8")
         legacy_scan = profile / "skills" / SCAN_SKILL
         scan_dest = (
             legacy_scan if (legacy_scan / "SKILL.md").is_file()

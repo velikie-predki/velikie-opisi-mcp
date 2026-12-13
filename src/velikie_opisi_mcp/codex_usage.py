@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-TOOL = re.compile(r"mcp__velikie[-_]opisi[-_]public(?:[-_]prod)?__inventory_recognition_(?:images|exchange|submit)")
+TOOL = re.compile(r"mcp__velikie[-_]opisi[-_]public(?:[-_]prod)?__inventory_(?:recognition_(?:images|exchange|submit)|benchmark_exchange)")
 SESSION_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", re.I)
 USAGE_RECORDS = ('"token_usage_record"', '"token_count"', '"turn_context"')
 

@@ -19,6 +19,7 @@ from mcp.types import ImageContent, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from .antigravity_usage import valid_conversation
+from .benchmark import MAX_BENCHMARK_TARGETS, SCAN, TICKET, VARIANT_PATTERN, directory as benchmark_directory, discard_scans, handoff, write_file
 from .client import ApiError, Client, ConnectionFailed, SessionExpired
 
 Entity = Literal["archives", "funds", "inventories", "cases", "projects", "documents", "records", "inventory_fields", "document_types", "document_fields", "images"]
@@ -30,6 +31,7 @@ READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=T
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 IMPORT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
 client: Client | None = None
+recognition_scan_folders: set[Path] = set()
 
 
 @asynccontextmanager
@@ -39,6 +41,11 @@ async def lifespan(server: MCPServer):
     try:
         yield {}
     finally:
+        for folder in tuple(recognition_scan_folders):
+            try:
+                _remove_recognition_scans(folder)
+            except (OSError, RuntimeError):
+                logging.getLogger(__name__).warning("Could not remove temporary recognition scans")
         client.close()
         client = None
 
@@ -114,6 +121,7 @@ def list_inventories(fund_id: int, limit: int = 100, offset: int = 0) -> dict:
 def list_cases(inventory_id: int, full_fields: bool = False, limit: int = 100, offset: int = 0) -> dict:
     """Дела описи: шифр, заголовок, даты, листаж, примечание.
     full_fields=true соответствует выключенному классическому виду: все видимые настроенные поля.
+    Если архив отключил выдачу заголовков, ВО вернёт ссылку на дело в поле url.
     """
     return api().read("cases", id=inventory_id, full_fields=full_fields, limit=limit, offset=offset)
 
@@ -353,10 +361,29 @@ class RecognitionSheetResult(BaseModel):
 MAX_RECOGNITION_TARGETS = 50
 MAX_RECOGNITION_REQUEST_BYTES = 2_097_152  # vp_api.php inventory_recognition body limit
 RECOGNITION_RETRY_DELAYS = (1, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800)
+MAX_INLINE_RECOGNITION_IMAGE_BYTES = 4 * 1024 * 1024  # conservative base64 budget for local transport
+RecognitionImageDelivery = Literal["inline", "auto", "files"]
 
 
 def _recognition_results_file(inventory_id: int, batch_id: str) -> Path:
     return Path(tempfile.gettempdir()).resolve() / "vo-ocr-results" / str(inventory_id) / batch_id / "results.json"
+
+
+def _recognition_scan_folder(inventory_id: int, batch_id: str) -> Path:
+    if type(inventory_id) is not int or inventory_id < 1 or not isinstance(batch_id, str) or not TICKET.fullmatch(batch_id):
+        raise ToolError("Некорректный ID пачки сканов.")
+    return _recognition_results_file(inventory_id, batch_id).parent / "scans"
+
+
+def _remove_recognition_scans(folder: Path) -> None:
+    if folder.resolve() != folder:
+        raise OSError("Invalid recognition scan directory")
+    if folder.is_dir():
+        for path in folder.glob("*.jpg"):
+            if SCAN.fullmatch(path.name):
+                path.unlink(missing_ok=True)
+        folder.rmdir()
+    recognition_scan_folders.discard(folder)
 
 
 def _recognition_submission(batch_id: str | None, results: list[RecognitionSheetResult] | None,
@@ -393,20 +420,39 @@ def _recognition_submission(batch_id: str | None, results: list[RecognitionSheet
     return [item.model_dump() for item in results] if results is not None else None
 
 
+RecognitionId = Annotated[int, Field(strict=True, gt=0)]
+RecognitionSheetIds = Annotated[list[Annotated[int, Field(strict=True, gt=0)]], Field(min_length=1)]
+
+
 async def _inventory_recognition(inventory_id: int, action: str, *, dtype: int = 0, jid: int | None = None,
+                                 recognition_id: int | None = None, sheet_ids: list[int] | None = None,
                                  **params: Any) -> dict:
     target = ({"inventory_id": inventory_id} if dtype == 0 and jid is None
               else {"did": inventory_id, "dtype": dtype, "jid": jid if jid is not None else -1})
     # Batch IDs and server receipts let the same request resume even if its response was lost.
     request = {"action": action, **target, **params}
+    if recognition_id is not None:
+        request["recognition_id"] = recognition_id
+    if sheet_ids is not None:
+        request["sheet_ids"] = sheet_ids
     for delay in chain(RECOGNITION_RETRY_DELAYS, repeat(RECOGNITION_RETRY_DELAYS[-1])):
         try:
-            return await to_thread(api().inventory_recognition, request)
+            response = await to_thread(api().inventory_recognition, request)
         except ConnectionFailed:
             logging.getLogger(__name__).warning(
                 "VO recognition %s for object %d: connection failed, next attempt in %d seconds", action, inventory_id, delay)
         except ApiError as error:
             raise ToolError(str(error)) from None
+        else:
+            if recognition_id is not None and response.get("recognition_id") != recognition_id:
+                raise ToolError("Сайт не подтвердил ID запуска для выбранных листов. Проверьте версию сайта и команду из буфера.")
+            ticket = params.get("batch_id")
+            if ticket is not None and action in ("submit", "exchange", "retry_empty"):
+                try:
+                    _remove_recognition_scans(_recognition_scan_folder(inventory_id, ticket))
+                except (OSError, RuntimeError):
+                    response["cleanup_error"] = "Не удалось удалить временные JPEG этой пачки."
+            return response
         await sleep(delay)
 
 
@@ -416,14 +462,17 @@ async def inventory_recognition_status(inventory_id: Annotated[int, Field(strict
                                  limit: Annotated[int, Field(ge=1, le=50)] = 20,
                                  include_results: bool = True,
                                  dtype: Literal[0, 1] = 0,
-                                 jid: Annotated[int, Field(ge=1, le=0xffffffff)] | None = None) -> dict:
+                                 jid: Annotated[int, Field(ge=1, le=0xffffffff)] | None = None,
+                                 recognition_id: RecognitionId | None = None,
+                                 sheet_ids: RecognitionSheetIds | None = None) -> dict:
     """Прогресс распознавания, отправленного из интерфейса ВО этим аккаунтом.
     inventory_id — ID описи (dtype=0) или документа (dtype=1). Передайте jid для отдельного задания.
+    Для выбранных листов передайте recognition_id и sheet_ids из команды сайта.
     Возвращает листы, признаки приёмки, ошибки и, по умолчанию, принятые строки. Лист без дел
     после приёмки имеет recognized=true и rows=[]. Переходите по next_offset до null.
     """
     return await _inventory_recognition(inventory_id, "status", dtype=dtype, jid=jid,
-        offset=offset, limit=limit, include_results=include_results)
+        offset=offset, limit=limit, include_results=include_results, recognition_id=recognition_id, sheet_ids=sheet_ids)
 
 
 @app.tool(annotations=WRITE, structured_output=False)
@@ -431,21 +480,27 @@ async def inventory_recognition_images(inventory_id: Annotated[int, Field(strict
                                  limit: Annotated[int, Field(ge=1, le=MAX_RECOGNITION_TARGETS)] | None = None,
                                  usage_snapshot: dict | None = None,
                                  dtype: Literal[0, 1] = 0,
-                                 jid: Annotated[int, Field(ge=1, le=0xffffffff)] | None = None) -> list[TextContent | ImageContent]:
+                                 jid: Annotated[int, Field(ge=1, le=0xffffffff)] | None = None,
+                                 image_delivery: RecognitionImageDelivery = "inline",
+                                 recognition_id: RecognitionId | None = None,
+                                 sheet_ids: RecognitionSheetIds | None = None) -> list[TextContent | ImageContent]:
     """Получить текущую пачку нераспознанных листов с промптом и JPEG. Лимит задаёт число
-    целевых листов. Сервер рассчитывает размер пачки по плотности заголовков, до 50 целевых
-    листов. При неизвестном числе заголовков сервер выдаёт до 25 целевых листов.
+    целевых листов. Сервер выдаёт до 25 целевых листов. Для плотных описей он уменьшает
+    пачку по числу заявленных заголовков.
     Следующий лист, если он есть, добавляется для контекста.
     Повторный вызов до сдачи возвращает
     ту же пачку. Распознавайте target_image_ids, context_image_id используйте только для продолжений.
     Отклонённые листы возвращаются в ближайшей пачке, с причиной по каждому листу в retry. Каждую пачку обрабатывайте
     в новой беседе Antigravity, сохраняя прогресс на сайте.
     inventory_id — ID описи или документа. Для документа укажите dtype=1, для задания — его jid.
+    Для выбранных листов передайте recognition_id и sheet_ids из команды сайта.
     prompt — штатный промпт батча для этого объекта. usage_snapshot заполняет хук Antigravity.
+    Для локального Antigravity используйте image_delivery="auto". Крупная пачка возвращается путями в image_files.
     """
     response = await _inventory_recognition(inventory_id, "images", dtype=dtype, jid=jid, limit=limit,
-        max_targets=MAX_RECOGNITION_TARGETS, usage_snapshot=usage_snapshot)
-    return _recognition_image_content(inventory_id, response)
+        max_targets=MAX_RECOGNITION_TARGETS, usage_snapshot=usage_snapshot,
+        recognition_id=recognition_id, sheet_ids=sheet_ids)
+    return _recognition_image_content(inventory_id, response, image_delivery)
 
 
 @app.tool(annotations=WRITE, structured_output=False)
@@ -458,23 +513,30 @@ async def inventory_recognition_exchange(
     results_file: str | None = None,
     dtype: Literal[0, 1] = 0,
     jid: Annotated[int, Field(ge=1, le=0xffffffff)] | None = None,
+    image_delivery: RecognitionImageDelivery = "inline",
+    recognition_id: RecognitionId | None = None,
+    sheet_ids: RecognitionSheetIds | None = None,
 ) -> list[TextContent | ImageContent]:
     """Без batch_id и результатов входит по ключу VO_API_KEY при необходимости и сразу выдаёт
-    текущую пачку, полный промпт, описание описи и JPEG. Сервер выбирает до 50 целевых листов
-    по плотности заголовков, limit может дополнительно ограничить пачку. Отдельный вход не требуется.
+    текущую пачку, полный промпт, описание описи и JPEG. Сервер выдаёт до 25 целевых листов
+    и уменьшает пачку для плотных описей. limit может дополнительно ограничить пачку. Отдельный вход не требуется.
     inventory_id — ID описи или документа. Для документа укажите dtype=1, для задания — его jid.
+    Для выбранных листов передайте recognition_id и sheet_ids из команды сайта на всех этапах.
     С batch_id и results или results_file принимает строки предыдущей пачки и отдаёт следующую пачку с JPEG
     и batch_prompt. В receipt содержится результат приёмки. complete=true означает, что распознавание
     завершена, receipt и total_usage уже содержат итоговую статистику. results_file — абсолютный
     путь из метаданных пачки или путь к scratch/results.json текущей беседы Antigravity.
     next_error означает, что приёмка сохранена,
     но следующая выдача временно невозможна. usage_snapshot заполняет хук Antigravity.
+    image_delivery="auto" выдаёт крупные пачки как локальные пути image_files вместо JPEG в JSON-RPC.
+    При ошибке размера фрейма повторите тот же вызов с image_delivery="files".
     """
     expected = _recognition_results_file(inventory_id, batch_id) if batch_id is not None else None
     submission = _recognition_submission(batch_id, results, results_file, expected, usage_snapshot, MAX_RECOGNITION_TARGETS)
     response = await _inventory_recognition(inventory_id, "exchange", dtype=dtype, jid=jid, batch_id=batch_id,
-        results=submission, limit=limit, max_targets=MAX_RECOGNITION_TARGETS, usage_snapshot=usage_snapshot)
-    return _recognition_image_content(inventory_id, response)
+        results=submission, limit=limit, max_targets=MAX_RECOGNITION_TARGETS, usage_snapshot=usage_snapshot,
+        recognition_id=recognition_id, sheet_ids=sheet_ids)
+    return _recognition_image_content(inventory_id, response, image_delivery)
 
 
 @app.tool(annotations=WRITE)
@@ -484,6 +546,8 @@ async def inventory_recognition_empty(
     usage_snapshot: dict | None = None,
     dtype: Literal[0, 1] = 0,
     jid: Annotated[int, Field(ge=1, le=0xffffffff)] | None = None,
+    recognition_id: RecognitionId | None = None,
+    sheet_ids: RecognitionSheetIds | None = None,
 ) -> dict:
     """Сообщить, что модель вернула пустой ответ без текста и вызовов инструментов.
     Сервер уменьшит следующую пачку вдвое и вернёт can_retry и next_limit без JPEG.
@@ -491,19 +555,120 @@ async def inventory_recognition_empty(
     При can_retry=false остановитесь. Передайте параметры той же описи, документа или задания.
     """
     return await _inventory_recognition(inventory_id, "retry_empty", dtype=dtype, jid=jid, batch_id=batch_id,
-        usage_snapshot=usage_snapshot)
+        usage_snapshot=usage_snapshot, recognition_id=recognition_id, sheet_ids=sheet_ids)
 
 
-def _recognition_image_content(inventory_id: int, result: dict) -> list[TextContent | ImageContent]:
+@app.tool(annotations=WRITE)
+def inventory_recognition_release(
+    inventory_id: Annotated[int, Field(strict=True, gt=0)],
+    batch_id: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")],
+) -> dict:
+    """Удалить временные локальные JPEG из image_files при остановке пачки. Состояние на сайте не меняется."""
+    try:
+        _remove_recognition_scans(_recognition_scan_folder(inventory_id, batch_id))
+    except (OSError, RuntimeError):
+        raise ToolError("Не удалось удалить временные JPEG этой пачки.") from None
+    return {"released": True}
+
+
+def _recognition_image_content(inventory_id: int, result: dict,
+                               delivery: RecognitionImageDelivery = "inline") -> list[TextContent | ImageContent]:
     images = result.pop("images")
     if images:
-        result["results_file"] = str(_recognition_results_file(inventory_id, result["batch_id"]))
+        ticket = result["batch_id"]
+        result["results_file"] = str(_recognition_results_file(inventory_id, ticket))
+        if delivery == "files" or (delivery == "auto" and
+                sum(len(row["image_base64"]) for row in images) > MAX_INLINE_RECOGNITION_IMAGE_BYTES):
+            folder = _recognition_scan_folder(inventory_id, ticket)
+            if folder.resolve() != folder:
+                raise ToolError("Некорректный каталог временных JPEG пачки.")
+            recognition_scan_folders.add(folder)
+            files = []
+            try:
+                for row in images:
+                    image_id = row["image_id"]
+                    data = base64.b64decode(row["image_base64"], validate=True)
+                    if type(image_id) is not int or image_id < 1 or not data.startswith(b"\xff\xd8"):
+                        raise ValueError("Invalid JPEG scan")
+                    path = folder / f"{image_id}.jpg"
+                    write_file(path, data)
+                    files.append({k: v for k, v in row.items() if k != "image_base64"} | {"file": str(path)})
+            except (OSError, KeyError, TypeError, ValueError):
+                try:
+                    _remove_recognition_scans(folder)
+                except (OSError, RuntimeError):
+                    logging.getLogger(__name__).warning("Could not remove incomplete recognition scans")
+                raise ToolError("Не удалось подготовить временные JPEG пачки.") from None
+            result["image_files"] = files
+            return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
     content: list[TextContent | ImageContent] = [TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
     for row in images:
         data = row.pop("image_base64")
         content.append(TextContent(type="text", text=json.dumps(row, ensure_ascii=False)))
         content.append(ImageContent(type="image", data=data, mime_type="image/jpeg"))
     return content
+
+
+BenchmarkVariant = Annotated[str, Field(pattern=f"^{VARIANT_PATTERN}$")]
+
+
+@app.tool(annotations=WRITE)
+async def inventory_benchmark_exchange(
+    inventory_id: Annotated[int, Field(strict=True, gt=0)],
+    variant: BenchmarkVariant,
+    run_token: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")],
+    batch_id: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")] | None = None,
+    results: Annotated[list[RecognitionSheetResult], Field(max_length=MAX_BENCHMARK_TARGETS)] | None = None,
+    usage_snapshot: dict | None = None,
+    results_file: str | None = None,
+) -> dict:
+    """Боевой прогон всей описи. Вариант session-N или agent-N задаёт от 1 до 200 целевых листов.
+    Для описи 4881 варианты agent-15-raw, agent-15-filtered и agent-15-color выдают одну выборку.
+    В filtered сервер применяет четыре фильтра PhotoConv. В color сохраняет цвет.
+    Размеры JPEG для всех вариантов совпадают.
+    Первая команда авторизуется и получает первую пачку с сайта.
+    Передайте рабочей сессии только batch_file. В нём промпт, схема полей, сканы и ошибки сервера.
+    Рабочая сессия сдаёт результаты тем же инструментом с batch_id и results или results_file.
+    Для файла передайте абсолютный путь results_file из пачки или scratch/results.json текущей беседы Antigravity.
+    Сервер принимает результаты штатным
+    конвейером и отдаёт новую пачку или итог. usage_snapshot заполняет хук Antigravity.
+    Оркестратор читает next.json по пути
+    next_after_this_batch предыдущей пачки. Результаты каждого варианта записываются на сайт отдельно.
+    """
+    expected = None
+    cleanup_error = None
+    try:
+        if results_file is not None and batch_id is not None:
+            expected = benchmark_directory(inventory_id, variant, batch_id) / "results.json"
+        submission = _recognition_submission(batch_id, results, results_file, expected, usage_snapshot, MAX_BENCHMARK_TARGETS)
+        response = await _inventory_recognition(
+            inventory_id, "benchmark_exchange", benchmark_run=f"{variant}:{run_token}", batch_id=batch_id,
+            results=submission, usage_snapshot=usage_snapshot,
+        )
+    finally:
+        if batch_id is not None:
+            try:
+                discard_scans(inventory_id, variant, batch_id, run_token)
+            except (OSError, ValueError) as error:
+                cleanup_error = f"Не удалось удалить временные сканы пачки {batch_id}: {error}"
+                logging.getLogger(__name__).warning("%s", cleanup_error)
+    if cleanup_error:
+        response["cleanup_error"] = cleanup_error
+    return handoff(inventory_id, variant, run_token, batch_id, response)
+
+
+@app.tool(annotations=READ)
+async def inventory_benchmark_status(
+    inventory_id: Annotated[int, Field(strict=True, gt=0)],
+    variant: BenchmarkVariant,
+    run_token: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")],
+    offset: Annotated[int, Field(ge=0)] = 0,
+    limit: Annotated[int, Field(ge=1, le=50)] = 50,
+    include_results: bool = False,
+) -> dict:
+    """Получить состояние или принятые строки одного сохранённого тестового прогона."""
+    return await _inventory_recognition(inventory_id, "benchmark_status", benchmark_run=f"{variant}:{run_token}", offset=offset,
+                                  limit=limit, include_results=include_results)
 
 
 @app.tool(annotations=WRITE)
@@ -513,18 +678,20 @@ async def inventory_recognition_submit(inventory_id: Annotated[int, Field(strict
                                  usage_snapshot: dict | None = None,
                                  results_file: str | None = None,
                                  dtype: Literal[0, 1] = 0,
-                                 jid: Annotated[int, Field(ge=1, le=0xffffffff)] | None = None) -> dict:
+                                 jid: Annotated[int, Field(ge=1, le=0xffffffff)] | None = None,
+                                 recognition_id: RecognitionId | None = None,
+                                 sheet_ids: RecognitionSheetIds | None = None) -> dict:
     """Сдать распознанные листы текущей пачки. Для каждого целевого image_id передайте text с
     JSON-массивом строк штатного промпта. Только для листа без самостоятельных строк укажите
     empty=true и text="[]". Сдайте results или укажите абсолютный results_file из метаданных пачки
     либо путь к scratch/results.json текущей беседы Antigravity. В retry вернутся ID и причины отказа.
-    Передайте тот же inventory_id, dtype и jid, которые использовали при получении пачки.
+    Передайте те же inventory_id, dtype, jid, recognition_id и sheet_ids, что и при получении пачки.
     usage_snapshot заполняет хук Antigravity. Сдача возвращает замер пачки и итог распознавания.
     """
     expected = _recognition_results_file(inventory_id, batch_id)
     submission = _recognition_submission(batch_id, results, results_file, expected, usage_snapshot, MAX_RECOGNITION_TARGETS)
     return await _inventory_recognition(inventory_id, "submit", dtype=dtype, jid=jid, batch_id=batch_id,
-        results=submission, usage_snapshot=usage_snapshot)
+        results=submission, usage_snapshot=usage_snapshot, recognition_id=recognition_id, sheet_ids=sheet_ids)
 
 
 def _read_recognition(oper: str, params: dict) -> dict:

@@ -168,6 +168,53 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(last[0].text)['receipt']['recognized'], 1)
         self.assertEqual(c.build, {'sysBuild': 123})
 
+    async def test_large_recognition_reply_uses_files_and_recovers_the_same_batch(self):
+        inventory = 101
+        first, second = 'a' * 32, 'b' * 32
+        jpeg = b"\xff\xd8\xff\xd9"
+        requests = []
+
+        def handle(req):
+            body = json.loads(req.content)
+            requests.append(body)
+            next_batch = first if body['batch_id'] is None else second
+            image_id = 12 if next_batch == first else 13
+            response = {
+                'batch_id': next_batch, 'target_image_ids': [image_id], 'context_image_id': None, 'prompt': 'prompt',
+                'images': [{'image_id': image_id, 'image_base64': base64.b64encode(jpeg).decode('ascii')}],
+            }
+            if 'X-VO-API-Key' in req.headers:
+                response['mcp_session'] = {'csrf': 'fixture', 'authenticated': True}
+            return httpx.Response(200, json={'result': response})
+
+        client = self.make(handle)
+        with (tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'VO_API_KEY': 'fixture'}),
+              patch.object(server, 'client', client), patch.object(server.tempfile, 'gettempdir', return_value=root),
+              patch.object(server, 'MAX_INLINE_RECOGNITION_IMAGE_BYTES', 7)):
+            initial = await server.inventory_recognition_exchange(inventory, image_delivery='auto')
+            fallback = await server.inventory_recognition_exchange(inventory, image_delivery='files')
+            self.assertEqual(len(initial), 1)
+            self.assertEqual(initial, fallback)
+            meta = json.loads(initial[0].text)
+            self.assertEqual(meta['batch_id'], first)
+            self.assertEqual(meta['target_image_ids'], [12])
+            self.assertNotIn('image_base64', initial[0].text)
+            image = Path(meta['image_files'][0]['file'])
+            self.assertEqual(image.read_bytes(), jpeg)
+            result = Path(meta['results_file'])
+            result.write_text(json.dumps([{'image_id': 12, 'text': '[]', 'empty': True}]), encoding='utf-8')
+            next_result = await server.inventory_recognition_exchange(inventory, first, results_file=str(result), image_delivery='files')
+            self.assertFalse(image.exists())
+            self.assertTrue(result.exists())
+            next_meta = json.loads(next_result[0].text)
+            self.assertEqual(next_meta['batch_id'], second)
+            next_scan = Path(next_meta['image_files'][0]['file'])
+            self.assertEqual(next_scan.read_bytes(), jpeg)
+            self.assertEqual(server.inventory_recognition_release(inventory, second), {'released': True})
+            self.assertFalse(next_scan.exists())
+        self.assertEqual([request['batch_id'] for request in requests], [None, None, first])
+        self.assertTrue(all('image_delivery' not in request for request in requests))
+
     async def test_recognition_retries_the_same_submission_with_requested_delays(self):
         expected_delays = [1, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 1800, 1800]
         ticket = "a" * 32
@@ -227,22 +274,105 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 await task
         self.assertEqual(len(requests), 1)
 
+    async def test_live_benchmark_handoff_keeps_the_next_batch_out_of_the_worker_context(self):
+        first_ticket, second_ticket, run_token = ("1" * 32, "2" * 32, "3" * 32)
+        calls = []
+
+        def batch(ticket, ids, context=None):
+            return {"inventory_id": 222259, "batch_id": ticket, "prompt": f"prompt for {ids}",
+                    "inventory_schema": {"language": "RU"}, "retry": [], "target_image_ids": ids,
+                    "context_image_id": context, "images": [
+                        {"image_id": image, "image_base64": "/9j/", "mime_type": "image/jpeg"}
+                        for image in ids + ([context] if context else [])
+                    ]}
+
+        def handle(req):
+            body = json.loads(req.content)
+            self.assertEqual(body["action"], "benchmark_exchange")
+            self.assertEqual(body["benchmark_run"], f"agent-20:{run_token}")
+            calls.append(body["batch_id"])
+            if body["batch_id"] is None:
+                result = batch(first_ticket, list(range(1, 21)), 21) | {
+                    "mcp_session": {"authenticated": True, "csrf": "benchmark"},
+                }
+            elif body["batch_id"] == first_ticket:
+                self.assertEqual(len(body["results"]), 20)
+                result = batch(second_ticket, list(range(21, 25))) | {"receipt": {"recognized": 20}}
+            else:
+                self.assertEqual(body["batch_id"], second_ticket)
+                result = {"complete": True, "images": [], "receipt": {"recognized": 24, "total": 24}}
+            return httpx.Response(200, json={"result": result})
+
+        def blank(image):
+            return server.RecognitionSheetResult(image_id=image, text="[]", empty=True)
+
+        client = self.make(handle)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
+            "VO_API_KEY": "fixture", "VO_BENCHMARK_DIR": root,
+        }), patch.object(server, "client", client):
+            first = await server.inventory_benchmark_exchange(222259, "agent-20", run_token)
+            self.assertNotIn("prompt", first)
+            worker = json.loads(Path(first["batch_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(worker["context_image_id"], 21)
+            self.assertEqual(worker["run_token"], run_token)
+            self.assertEqual(len(worker["images"]), 21)
+            self.assertTrue(all(Path(image["file"]).is_file() for image in worker["images"]))
+            results_file = Path(worker["results_file"])
+            results_file.write_text(json.dumps([blank(i).model_dump() for i in range(1, 21)]), encoding="utf-8")
+            second = await server.inventory_benchmark_exchange(
+                222259, "agent-20", run_token, first_ticket, results_file=str(results_file))
+            self.assertTrue(results_file.is_file())
+            self.assertFalse(any(Path(image["file"]).exists() for image in worker["images"]))
+            next_worker = json.loads(Path(second["batch_file"]).read_text(encoding="utf-8"))
+            self.assertTrue(all(Path(image["file"]).is_file() for image in next_worker["images"]))
+            self.assertEqual(second, json.loads(Path(first["next_after_this_batch"]).read_text(encoding="utf-8")))
+            final = await server.inventory_benchmark_exchange(
+                222259, "agent-20", run_token, second_ticket, [blank(i) for i in range(21, 25)])
+            self.assertTrue(final["complete"])
+            self.assertFalse(any(Path(image["file"]).exists() for image in next_worker["images"]))
+            self.assertEqual(final["receipt"]["recognized"], 24)
+            self.assertEqual(final, json.loads(Path(second["next_after_this_batch"]).read_text(encoding="utf-8")))
+            self.assertEqual(calls, [None, first_ticket, second_ticket])
+
+    async def test_benchmark_failed_submission_discards_images_and_retains_results(self):
+        ticket = "1" * 32
+        token = "a" * 32
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"VO_BENCHMARK_DIR": root}):
+            batch = server.handoff(13, "agent-1", token, None, {
+                "images": [{"image_id": 3, "image_base64": "/9j/", "mime_type": "image/jpeg"}],
+                "batch_id": ticket, "target_image_ids": [3], "context_image_id": None,
+                "retry": [], "prompt": "test", "inventory_schema": {},
+            })
+            results = Path(batch["results_file"])
+            results.write_text('invalid JSON retained for diagnosis', encoding="utf-8")
+            with self.assertRaises(server.ToolError):
+                await server.inventory_benchmark_exchange(13, "agent-1", token, ticket, results_file=str(results))
+            self.assertFalse(results.with_name("3.jpg").exists())
+            self.assertTrue(results.is_file())
+
     async def test_document_job_keeps_its_scope_on_every_request(self):
         requested = []
         ticket = 'e' * 32
         row = server.RecognitionSheetResult(image_id=1, text='[]', empty=True)
         def recognition(body):
             requested.append(body)
-            return {'images': []}
+            return {'images': [], 'recognition_id': 110}
+        scope = {'dtype': 1, 'jid': 72, 'recognition_id': 110, 'sheet_ids': [1, 3]}
         with patch.object(server, 'api') as client:
             client.return_value.inventory_recognition.side_effect = recognition
-            await server.inventory_recognition_exchange(13, dtype=1, jid=72)
-            await server.inventory_recognition_submit(13, ticket, [row], dtype=1, jid=72)
-            await server.inventory_recognition_empty(13, ticket, dtype=1, jid=72)
-            await server.inventory_recognition_status(13, dtype=1, jid=72)
-        self.assertEqual([body['action'] for body in requested], ['exchange', 'submit', 'retry_empty', 'status'])
+            await server.inventory_recognition_exchange(13, **scope)
+            await server.inventory_recognition_submit(13, ticket, [row], **scope)
+            await server.inventory_recognition_empty(13, ticket, **scope)
+            await server.inventory_recognition_status(13, **scope)
+            await server.inventory_recognition_images(13, **scope)
+            client.return_value.inventory_recognition.side_effect = None
+            client.return_value.inventory_recognition.return_value = {'images': [], 'recognition_id': 111}
+            with self.assertRaisesRegex(server.ToolError, 'не подтвердил ID запуска'):
+                await server.inventory_recognition_exchange(13, **scope)
+        self.assertEqual([body['action'] for body in requested], ['exchange', 'submit', 'retry_empty', 'status', 'images'])
         for body in requested:
-            self.assertEqual((body['did'], body['dtype'], body['jid']), (13, 1, 72))
+            self.assertEqual(body['did'], 13)
+            self.assertEqual({key: body[key] for key in scope}, scope)
             self.assertNotIn('inventory_id', body)
         self.assertEqual(requested[2]['batch_id'], ticket)
         self.assertNotIn('results', requested[2])
@@ -272,9 +402,20 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                     await server.inventory_recognition_submit(101, ticket, usage_snapshot=snapshot, results_file=str(scratch))
                 submit.assert_called_once()
 
-    def test_recognition_tools_accept_results_files(self):
+    def test_benchmark_tools_advertise_parameters_under_short_names(self):
         tools = {tool.name: tool.parameters for tool in server.app._tool_manager.list_tools()}
-        for name in ("inventory_recognition_exchange", "inventory_recognition_submit"):
+        for name in ("inventory_benchmark_exchange", "inventory_benchmark_status"):
+            with self.subTest(name=name):
+                self.assertEqual(tools[name]["required"], ["inventory_id", "variant", "run_token"])
+                pattern = tools[name]["properties"]["variant"]["pattern"]
+                for variant in ("session-25", "agent-25", "agent-50", "agent-100", "agent-200",
+                                "agent-15-raw", "agent-15-filtered", "agent-15-color"):
+                    self.assertRegex(variant, pattern)
+                for variant in ("session-0", "session-025", "agent-201", "session-15-filtered", "agent-25-filtered", "agent-25-color"):
+                    self.assertNotRegex(variant, pattern)
+        results = tools["inventory_benchmark_exchange"]["properties"]["results"]["anyOf"][0]
+        self.assertEqual(results["maxItems"], 200)
+        for name in ("inventory_recognition_exchange", "inventory_recognition_submit", "inventory_benchmark_exchange"):
             self.assertIn("results_file", tools[name]["properties"])
 
     def test_search_refreshes_expired_anonymous_session(self):

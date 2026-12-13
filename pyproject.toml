@@ -14,16 +14,21 @@ dependencies = ["mcp>=2.2,<3", "httpx>=0.28,<1", "pydantic>=2,<3", "keyring>=25.
 Homepage = "https://inv.velikie.org"
 
 [project.scripts]
-velikie-opisi-setup = "velikie_opisi_mcp.setup:main"
 velikie-opisi-mcp = "velikie_opisi_mcp.server:main"
 velikie-opisi-antigravity-usage = "velikie_opisi_mcp.antigravity_usage:main"
+velikie-opisi-antigravity-queue = "velikie_opisi_mcp.antigravity_queue:main"
+velikie-opisi-setup = "velikie_opisi_mcp.setup:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.data-files]
+"share/velikie-opisi-mcp" = ["GUIDE.md"]
 "share/velikie-opisi-mcp/skills/recognize-inventory" = ["skills/recognize-inventory/SKILL.md"]
+"share/velikie-opisi-mcp/skills/vo_getlimits" = ["skills/vo_getlimits/SKILL.md"]
+"share/velikie-opisi-mcp/skills/codex" = ["skills/codex/hooks.json"]
 "share/velikie-opisi-mcp/skills/codex/recognize-inventory" = ["skills/codex/recognize-inventory/SKILL.md"]
+"share/velikie-opisi-mcp/skills/codex/vo-getlimits" = ["skills/codex/vo-getlimits/SKILL.md"]
 "share/velikie-opisi-mcp/skills/claude/recognize-inventory" = ["skills/claude/recognize-inventory/SKILL.md"]
 "share/velikie-opisi-mcp/skills/velikie-opisi-scans" = ["skills/velikie-opisi-scans/SKILL.md"]
 "share/velikie-opisi-mcp/skills/velikie-opisi-scans/references" = ["skills/velikie-opisi-scans/references/site-operations.md"]

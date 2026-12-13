@@ -14,7 +14,7 @@ from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 OCR_TOOLS = ("inventory_recognition_images", "inventory_recognition_submit", "inventory_recognition_exchange",
-             "inventory_recognition_empty")
+             "inventory_recognition_empty", "inventory_benchmark_exchange")
 APP_QUOTA_RPC = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
 
 
@@ -24,6 +24,22 @@ def snapshot_path(conversation_id: str) -> Path:
 
 def valid_conversation(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9-]{36}", value) is not None
+
+
+def antigravity_surface(transcript: object, conversation: str, *, require_file: bool = True) -> str | None:
+    if not isinstance(transcript, str) or not valid_conversation(conversation):
+        return None
+    try:
+        path = Path(transcript).expanduser().resolve()
+        if path.name not in ("transcript.jsonl", "transcript_full.jsonl"):
+            return None
+        for surface, directory in (("antigravity-app", "antigravity"), ("antigravity-cli", "antigravity-cli")):
+            logs = (Path.home() / ".gemini" / directory / "brain" / conversation / ".system_generated" / "logs").resolve()
+            if path.parent == logs and (not require_file or path.is_file()):
+                return surface
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
 
 
 def statusline(payload: dict) -> None:
@@ -167,7 +183,8 @@ def pre_tool_use(payload: dict) -> dict:
         return result
 
     now = time.time_ns() // 1_000_000
-    snapshot = {"conversation_id": conversation, "captured_at_ms": now, **model_fields(payload.get("modelName"))}
+    current_model = model_fields(payload.get("modelName"))
+    snapshot = {"conversation_id": conversation, "captured_at_ms": now, **current_model}
     try:
         live = json.loads(snapshot_path(conversation).read_text(encoding="utf-8"))
         if live["conversation_id"] == conversation and 0 <= now - live["captured_at_ms"] <= 5000:
@@ -181,6 +198,13 @@ def pre_tool_use(payload: dict) -> dict:
             pass
     if "input_tokens" not in snapshot and "model" not in snapshot:
         return result
+    surface = antigravity_surface(payload.get("transcriptPath"), conversation)
+    if surface:
+        snapshot["client_surface"] = surface
+    if current_model:
+        if current_model["model"] != snapshot.get("model"):
+            snapshot.pop("effort", None)
+        snapshot.update(current_model)
     if "input_tokens" in snapshot and not snapshot.get("quota"):
         quota = app_quota(payload.get("transcriptPath") or "")
         if quota:

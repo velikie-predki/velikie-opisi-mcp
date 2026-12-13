@@ -120,7 +120,7 @@ class AntigravityUsageTests(unittest.TestCase):
             (daemon / "hub_52504.json").write_text('{"httpPort": 52504, "csrfToken": "test-token"}', encoding="utf-8")
             connect.return_value.getresponse.side_effect = [quota_response(0.84), quota_response(0.83), OSError()]
             event = {"conversationId": conversation, "transcriptPath": str(transcript), "modelName": "gemini-4-argon-medium",
-                     "toolCall": {"name": "mcp_vo_inventory_recognition_exchange", "args": {"inventory_id": 42}}}
+                     "toolCall": {"name": "mcp_vo_inventory_benchmark_exchange", "args": {"inventory_id": 42}}}
 
             before = usage.pre_tool_use(event)["overwrite"]["usage_snapshot"]
             event["toolCall"]["args"]["batch_id"] = "test-batch"
@@ -133,6 +133,8 @@ class AntigravityUsageTests(unittest.TestCase):
                 "gemini-weekly": {"remaining_fraction": 0.84, "reset_time": reset},
                 "gemini-5h": {"remaining_fraction": 0.75, "reset_time": reset},
             })
+            self.assertEqual(before["client_surface"], "antigravity-app")
+            self.assertEqual(before["model"], "gemini-4-argon")
             self.assertEqual(after["quota"]["gemini-weekly"]["remaining_fraction"], 0.83)
             self.assertNotIn("quota", unavailable)
             self.assertEqual(unavailable["token_source"], "transcript")
