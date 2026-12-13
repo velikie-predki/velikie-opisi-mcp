@@ -86,8 +86,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(server.process_images(42, 0, {"uploadProcessId": 88}), {"processId": 99})
         self.assertEqual(seen, ["session", "session", "login", "ajax"])
 
-    def test_process_images_preserves_explicit_skip_left(self):
-        for skip_left in (0, 1):
+    def test_process_images_defaults_null_and_preserves_explicit_skip_left(self):
+        for skip_left, expected in ((None, "0"), (0, "0"), (1, "1")):
             with self.subTest(skip_left=skip_left):
                 seen = []
 
@@ -107,7 +107,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                         server.process_images(42, 1, {"splitSpread": 1, "skipLeftInSpread": skip_left}),
                         {"processId": 99},
                     )
-                self.assertEqual(seen, [str(skip_left)])
+                self.assertEqual(seen, [expected])
 
     def test_process_images_does_not_send_resize_without_csrf(self):
         seen = []
