@@ -422,6 +422,7 @@ def _recognition_submission(batch_id: str | None, results: list[RecognitionSheet
 
 RecognitionId = Annotated[int, Field(strict=True, gt=0)]
 RecognitionSheetIds = Annotated[list[Annotated[int, Field(strict=True, gt=0)]], Field(min_length=1)]
+RecognitionBatchSize = Annotated[int, Field(strict=True, ge=1, le=MAX_RECOGNITION_TARGETS)]
 
 
 async def _inventory_recognition(inventory_id: int, action: str, *, dtype: int = 0, jid: int | None = None,
@@ -483,10 +484,11 @@ async def inventory_recognition_images(inventory_id: Annotated[int, Field(strict
                                  jid: Annotated[int, Field(ge=1, le=0xffffffff)] | None = None,
                                  image_delivery: RecognitionImageDelivery = "inline",
                                  recognition_id: RecognitionId | None = None,
-                                 sheet_ids: RecognitionSheetIds | None = None) -> list[TextContent | ImageContent]:
-    """Получить текущую пачку нераспознанных листов с промптом и JPEG. Лимит задаёт число
-    целевых листов. Сервер выдаёт до 25 целевых листов. Для плотных описей он уменьшает
-    пачку по числу заявленных заголовков.
+                                 sheet_ids: RecognitionSheetIds | None = None,
+                                 batch_size: RecognitionBatchSize | None = None) -> list[TextContent | ImageContent]:
+    """Получить текущую пачку нераспознанных листов с промптом и JPEG. Авторазмер — до 25
+    целевых листов с поправкой на плотность. limit ограничивает авторазмер. batch_size отдельно
+    от limit задаёт размер новой пачки до 50 по полю batch_size_limit. Ограничения режима и повторов действуют.
     Следующий лист, если он есть, добавляется для контекста.
     Повторный вызов до сдачи возвращает
     ту же пачку. Распознавайте target_image_ids, context_image_id используйте только для продолжений.
@@ -497,9 +499,12 @@ async def inventory_recognition_images(inventory_id: Annotated[int, Field(strict
     prompt — штатный промпт батча для этого объекта. usage_snapshot заполняет хук Antigravity.
     Для локального Antigravity используйте image_delivery="auto". Крупная пачка возвращается путями в image_files.
     """
+    if batch_size is not None and limit is not None:
+        raise ToolError("Укажите только batch_size или limit.")
     response = await _inventory_recognition(inventory_id, "images", dtype=dtype, jid=jid, limit=limit,
         max_targets=MAX_RECOGNITION_TARGETS, usage_snapshot=usage_snapshot,
-        recognition_id=recognition_id, sheet_ids=sheet_ids)
+        recognition_id=recognition_id, sheet_ids=sheet_ids,
+        **({"batch_size": batch_size} if batch_size is not None else {}))
     return _recognition_image_content(inventory_id, response, image_delivery)
 
 
@@ -516,10 +521,12 @@ async def inventory_recognition_exchange(
     image_delivery: RecognitionImageDelivery = "inline",
     recognition_id: RecognitionId | None = None,
     sheet_ids: RecognitionSheetIds | None = None,
+    batch_size: RecognitionBatchSize | None = None,
 ) -> list[TextContent | ImageContent]:
     """Без batch_id и результатов входит по ключу VO_API_KEY при необходимости и сразу выдаёт
-    текущую пачку, полный промпт, описание описи и JPEG. Сервер выдаёт до 25 целевых листов
-    и уменьшает пачку для плотных описей. limit может дополнительно ограничить пачку. Отдельный вход не требуется.
+    текущую пачку, полный промпт, описание описи и JPEG. Авторазмер — до 25 целевых листов
+    с поправкой на плотность. limit ограничивает авторазмер. batch_size отдельно от limit задаёт
+    размер новой пачки до 50 по полю batch_size_limit. Ограничения режима и повторов действуют.
     inventory_id — ID описи или документа. Для документа укажите dtype=1, для задания — его jid.
     Для выбранных листов передайте recognition_id и sheet_ids из команды сайта на всех этапах.
     С batch_id и results или results_file принимает строки предыдущей пачки и отдаёт следующую пачку с JPEG
@@ -531,11 +538,14 @@ async def inventory_recognition_exchange(
     image_delivery="auto" выдаёт крупные пачки как локальные пути image_files вместо JPEG в JSON-RPC.
     При ошибке размера фрейма повторите тот же вызов с image_delivery="files".
     """
+    if batch_size is not None and limit is not None:
+        raise ToolError("Укажите только batch_size или limit.")
     expected = _recognition_results_file(inventory_id, batch_id) if batch_id is not None else None
     submission = _recognition_submission(batch_id, results, results_file, expected, usage_snapshot, MAX_RECOGNITION_TARGETS)
     response = await _inventory_recognition(inventory_id, "exchange", dtype=dtype, jid=jid, batch_id=batch_id,
         results=submission, limit=limit, max_targets=MAX_RECOGNITION_TARGETS, usage_snapshot=usage_snapshot,
-        recognition_id=recognition_id, sheet_ids=sheet_ids)
+        recognition_id=recognition_id, sheet_ids=sheet_ids,
+        **({"batch_size": batch_size} if batch_size is not None else {}))
     return _recognition_image_content(inventory_id, response, image_delivery)
 
 
