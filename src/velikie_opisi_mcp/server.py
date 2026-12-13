@@ -424,7 +424,7 @@ RecognitionId = Annotated[int, Field(strict=True, gt=0)]
 RecognitionSheetIds = Annotated[list[Annotated[int, Field(strict=True, gt=0)]], Field(min_length=1)]
 RecognitionBatchSize = Annotated[int, Field(strict=True, ge=1, le=MAX_RECOGNITION_TARGETS)]
 RecognitionOutputTokenBudget = Annotated[int, Field(strict=True, ge=1, le=0xffffffff)]
-DEFAULT_RECOGNITION_OUTPUT_TOKEN_BUDGET = 8192
+DEFAULT_RECOGNITION_OUTPUT_TOKEN_BUDGET = 32768
 
 
 def _recognition_sizing(limit: int | None, batch_size: int | None, output_token_budget: int | None) -> dict:
@@ -506,7 +506,7 @@ async def inventory_recognition_images(inventory_id: Annotated[int, Field(strict
     от limit задаёт размер новой пачки до 50 по полю batch_size_limit, в том числе при плотном тексте.
     Режим одного листа и лимит повторов ограничивают размер.
     При автоматическом размере сервер использует выходные токены последней успешно принятой пачки.
-    output_token_budget — рабочий бюджет (8192 по умолчанию, null отключает подстройку).
+    output_token_budget — рабочий бюджет (32768 по умолчанию, null отключает подстройку).
     adaptive_batch_size сообщает расчётный размер, если сервер применил подстройку.
     Следующий лист, если он есть, добавляется для контекста.
     Повторный вызов до сдачи возвращает
@@ -546,7 +546,7 @@ async def inventory_recognition_exchange(
     размер новой пачки до 50 по полю batch_size_limit, в том числе при плотном тексте.
     Режим одного листа и лимит повторов ограничивают размер.
     В автоматическом режиме сервер подбирает размер по выходным токенам последней успешной пачки.
-    output_token_budget — рабочий бюджет (8192 по умолчанию, null отключает подстройку).
+    output_token_budget — рабочий бюджет (32768 по умолчанию, null отключает подстройку).
     adaptive_batch_size сообщает расчётный размер, если сервер применил подстройку.
     inventory_id — ID описи или документа. Для документа укажите dtype=1, для задания — его jid.
     Для выбранных листов передайте recognition_id и sheet_ids из команды сайта на всех этапах.

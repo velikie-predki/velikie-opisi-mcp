@@ -27,7 +27,7 @@ class RecognitionBatchSizeTests(unittest.IsolatedAsyncioTestCase):
             for tool in (server.inventory_recognition_images, server.inventory_recognition_exchange):
                 response = await tool(12)
                 self.assertIn('"adaptive_batch_size": 30', response[0].text)
-                self.assertEqual(request.await_args.kwargs["output_token_budget"], 8192)
+                self.assertEqual(request.await_args.kwargs["output_token_budget"], 32768)
                 await tool(12, output_token_budget=4096)
                 self.assertEqual(request.await_args.kwargs["output_token_budget"], 4096)
                 await tool(12, output_token_budget=None)
