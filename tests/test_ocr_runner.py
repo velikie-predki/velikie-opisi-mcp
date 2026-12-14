@@ -102,6 +102,9 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(len(self.workers), 2)
         self.assertIsNot(self.workers[0], self.workers[1])
         self.assertEqual(self.request.call_count, 4)
+        from velikie_opisi_mcp.ocr_monitor import events
+        stages = [event["kind"] for event in reversed(events(OWNER))]
+        self.assertEqual(stages, ["quota", "agent", "exchange", "read", "save", "submit", "complete"] * 2)
         for call in self.request.call_args_list[2:]:
             self.assertEqual(call.args[0]["sheet_ids"], [30, 31])
             self.assertEqual(call.args[0]["jid"], 13)
@@ -118,6 +121,8 @@ class ControllerTests(unittest.TestCase):
         runner.drive(OWNER)
         self.assertEqual(len(self.workers), 1)
         self.assertEqual(self.request.call_args_list[-1], self.request.call_args_list[-2])
+        from velikie_opisi_mcp.ocr_monitor import events
+        self.assertEqual([e["kind"] for e in events(OWNER)[:4]], ["complete", "resubmit", "quota", "error"])
 
     def test_second_rejection_stops(self):
         self.enqueue("/recognize-inventory 11")

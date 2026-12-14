@@ -17,10 +17,14 @@ Homepage = "https://inv.velikie.org"
 velikie-opisi-mcp = "velikie_opisi_mcp.server:main"
 velikie-opisi-antigravity-usage = "velikie_opisi_mcp.antigravity_usage:main"
 velikie-opisi-antigravity-queue = "velikie_opisi_mcp.antigravity_queue:main"
+velikie-opisi-ocr-monitor = "velikie_opisi_mcp.ocr_monitor:main"
 velikie-opisi-setup = "velikie_opisi_mcp.setup:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+velikie_opisi_mcp = ["ocr_monitor.html"]
 
 [tool.setuptools.data-files]
 "share/velikie-opisi-mcp" = ["GUIDE.md"]

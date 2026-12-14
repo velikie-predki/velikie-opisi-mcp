@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Монитор распознавания · Великие описи</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f6;color:#1c3441;font:14px/1.5 "Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1440px;margin:auto;padding:24px 3vw}header,.bar,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:26px;letter-spacing:-.7px}h2{font-size:17px}small,.muted{color:#59707b;font-size:13px}
+#live{color:#136650;font-weight:600}#live:before{content:"";display:inline-block;background:currentColor;border-radius:50%;width:8px;height:8px;margin-right:8px}
+#live.off,.warn{color:#a03925}header{margin-bottom:22px}.box{background:white;border:1px solid #dbe2e6;border-radius:12px;overflow:hidden}
+select,button{background:#fff;border:1px solid #c5d1d6;color:#173947;max-width:100%;border-radius:7px;font:inherit;padding:7px 12px}
+button,select{cursor:pointer}button:hover{background:#f0f5f5}#summary{padding:18px 20px;margin:12px 0 24px}
+#status{font-weight:600;font-size:16px}#stats{display:grid;grid-template-columns:repeat(5,1fr);gap:16px;margin:18px 0}
+strong{display:block;font-size:21px}progress{display:block;width:100%;height:9px;accent-color:#16755e;margin-bottom:12px}
+progress[hidden]{display:none}#info{overflow-wrap:anywhere}.bar{padding:14px 18px}.scroll{overflow:auto;max-height:58vh}
+table{width:100%;border-collapse:separate;border-spacing:0;text-align:left;font-size:14px}th{position:sticky;top:0;background:#edf2f4;color:#445d6b;font-size:13px}
+th,td{padding:10px 18px;border-top:1px solid #e6ebed;vertical-align:top}td:first-child{white-space:nowrap;width:120px}td:nth-child(2){width:26%}td:nth-child(3){width:24%;font-weight:600}
+tr:hover td{background:#f7fafb}.complete,.accepted{color:#126148}.error{color:#a03925}.retry,.retry_empty,.fallback,.quota_low,.quota_exhausted{color:#925410}
+td small{display:block;font-weight:400}#empty{text-align:center;padding:38px 14px;color:#59707b}footer{margin-top:14px}
+@media(max-width:800px){#stats{grid-template-columns:repeat(2,1fr)}th,td{padding:8px}table{min-width:660px}h1{font-size:22px}}
+</style>
+</head><body><main>
+<header><div><small>ВЕЛИКИЕ ОПИСИ &nbsp; / &nbsp; MCP</small><h1>Монитор распознавания</h1></div><div id="live" role="status">Подключение…</div></header>
+<div class="row"><select id="queue" aria-label="Очередь"><option value="">Все очереди</option></select><small id="counts"></small></div>
+<section class="box" id="summary">
+<div class="row"><h2 id="name"></h2><div id="status"></div></div>
+<div id="stats"></div>
+<progress id="progress" aria-label="Листы" hidden></progress>
+<div class="muted" id="info"></div>
+</section>
+<section class="box">
+<div class="bar"><h2>Журнал событий</h2><div class="row">
+<select id="filter" aria-label="События"><option value="">Все события</option><option value="errors">Ошибки и повторы</option>
+<option value="usage">Токены и квота</option><option value="zoom">Фрагменты</option></select>
+<button id="freeze">Приостановить просмотр</button></div></div>
+<div class="scroll"><table><thead><tr><th>Время</th><th>Объект и очередь</th><th>Этап</th><th>Подробности</th></tr></thead><tbody id="rows"></tbody></table>
+<div id="empty">Ожидание событий</div></div>
+</section>
+<footer class="muted">Обновление каждые 2 секунды · До 250 последних событий · Закрытие окна не останавливает очередь</footer>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), picker=$('queue');
+const num=n=>n==null?'—':n.toLocaleString('ru-RU'), clock=t=>new Date(t*1000).toLocaleTimeString('ru-RU');
+const pct=n=>n==null?'—':num(n)+'%';
+function node(tag,txt){const el=document.createElement(tag);el.textContent=txt;return el}
+function label(q){return (q.name||'Очередь')+(q.run?' · запуск №'+q.run:'')+' · '+q.owner.slice(0,8)}
+function duration(t){return Math.floor(t/60)+' мин '+(t%60)+' с'}
+let frozen=false,waiting=false,previous='',last='',snapshot;
+function show(data){
+ const queues=data.queues,signature=JSON.stringify(queues.map(q=>[label(q),q.status]));
+ if(previous!==signature){
+   previous=signature;
+   const current=picker.value;
+   picker.length=1;
+   queues.forEach(q=>picker.add(new Option(label(q)+' · '+q.status,q.owner)));
+   picker.value=current;
+   if(picker.selectedIndex<0)picker.selectedIndex=0;
+ }
+ $('counts').textContent='Очередей '+queues.length+'  ·  Открытых пачек '+queues.filter(q=>q.active).length;
+ const q=queues.find(x=>x.owner===picker.value)||queues[0];
+ $('name').textContent=q?label(q):'Пока нет очередей';
+ $('status').textContent=q?q.status:'';
+ $('status').className=q&&q.hold?'warn':'';
+ $('stats').textContent='';
+ $('progress').hidden=true;
+ $('info').textContent='Запустите распознавание в Antigravity. Монитор подключится автоматически.';
+ if(q){
+  const values=[['Готово объектов',q.done+' / '+q.count],['Принято листов',num(q.recognized)+' / '+num(q.total)],
+    ['Строк',num(q.rows)],['Токены · вход / выход',num(q.incoming)+' / '+num(q.outgoing)],['Квота · 5 ч / неделя',pct(q.short)+' / '+pct(q.weekly)]];
+  for(const [k,v] of values){const card=node('div','');card.append(node('small',k),node('strong',v));$('stats').append(card)}
+  if(q.total&&q.recognized!=null){$('progress').hidden=false;$('progress').max=q.total;$('progress').value=q.recognized}
+  const now=Math.floor(Date.now()/1000), notes=[];
+  if(!picker.value)notes.push('Сводка по первой очереди списка');
+  if(q.started)notes.push('Пачка открыта '+duration(Math.max(0,now-q.started)));
+  if(q.retry>now&&!q.hold)notes.push('Проверка через '+duration(q.retry-now));
+  if(q.batch)notes.push('Пачка '+q.batch);
+  notes.push('Очередь '+q.owner);
+  $('info').textContent=notes.join('  ·  ');
+ }
+ const kinds={errors:['error','retry','retry_empty','fallback','recover','resubmit','quota_exhausted','quota_unavailable'],
+   usage:['save','agent','quota','quota_low','usage_settling','quota_exhausted','quota_unavailable'],zoom:['render','details','fallback']};
+ const filter=kinds[$('filter').value],events=data.events.filter(e=>!filter||filter.includes(e.kind));
+ const key=JSON.stringify([picker.value,$('filter').value,events[0]?.id,events.length]);
+ if(key===last)return;
+ last=key;
+ const content=document.createDocumentFragment();
+ for(const e of events){
+   const tr=node('tr',''),date=node('td',clock(e.ts)),name=node('td',(e.name||'Очередь')+(e.run?' · №'+e.run:'')),stage=node('td',e.stage);
+   date.append(node('small',new Date(e.ts*1000).toLocaleDateString('ru-RU')));
+   name.append(node('small',e.owner.slice(0,8)));name.title=e.owner;
+   stage.className=e.kind;
+   if(e.batch){stage.append(node('small','Пачка '+e.batch.slice(0,8)));stage.title=e.batch}
+   tr.append(date,name,stage,node('td',e.detail||'—'));content.append(tr);
+ }
+ $('rows').replaceChildren(content);
+ $('empty').hidden=events.length>0;
+ $('empty').textContent=filter?'Нет подходящих событий':'Для этой очереди ещё нет событий. Подробный журнал ведётся с момента обновления процесса.';
+}
+async function refresh(){
+ if(waiting)return;
+ const id=picker.value;
+ waiting=true;
+ try{
+   const r=await fetch('data?'+id,{cache:'no-store'});
+   if(!r.ok)throw Error();
+   const data=await r.json();
+   if(!frozen&&id===picker.value){
+    snapshot=data;show(data);
+    $('live').className='';$('live').textContent='Обновлено '+clock(Date.now()/1000);
+   }
+ }catch(err){$('live').className='off';$('live').textContent='Нет связи · повтор через 2 с'}
+ finally{waiting=false;if(id!==picker.value)refresh()}
+}
+$('filter').onchange=()=>{if(snapshot)show(snapshot)};
+picker.onchange=refresh;
+$('freeze').onclick=()=>{
+ frozen=!frozen;picker.disabled=frozen;
+ $('freeze').textContent=frozen?'Продолжить просмотр':'Приостановить просмотр';
+ if(frozen)$('live').textContent='Просмотр приостановлен';else refresh();
+};
+refresh();setInterval(refresh,2000);
+</script>
+</body></html>

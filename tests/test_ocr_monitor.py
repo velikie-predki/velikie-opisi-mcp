@@ -1,0 +1,74 @@
+from contextlib import closing
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import threading
+import unittest
+from unittest.mock import patch
+
+from velikie_opisi_mcp import antigravity_queue as queue
+from velikie_opisi_mcp import ocr_events as log, ocr_monitor as monitor
+
+
+OWNER = "12345678-1234-1234-1234-123456789000"
+
+
+class MonitorTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(queue, "queue_file", return_value=Path(directory) / "queue.sqlite3"))
+
+    def test_history_is_optional_and_read_only(self):
+        self.assertEqual(monitor.snapshot(), {"queues": [], "events": []})
+        self.assertFalse(queue.queue_file().exists())
+        self.assertFalse(log.log_file().exists())
+        with queue.session(OWNER) as state:
+            queue.enqueue(state, queue.targets("/recognize-inventory 30 dtype=1"))
+            state["jobs"][0]["receipt"] = {"total_usage": [1, 2], "recognized": 4, "total": 8}
+            state["hold"] = "untrusted text"
+        old = queue.queue_file().read_bytes()
+        data = monitor.snapshot()
+        self.assertEqual(queue.queue_file().read_bytes(), old)
+        self.assertEqual(data["queues"][0]["recognized"], 4)
+        self.assertTrue(data["queues"][0]["hold"])
+        self.assertNotIn("untrusted", json.dumps(data))
+
+    def test_events_are_scoped_and_do_not_include_arbitrary_text(self):
+        other = OWNER[::-1]
+        target = {"inventory_id": 30, "dtype": 1, "recognition_id": 42, "unknown": "private content"}
+        log.record(other, "save", target, input_tokens=123, output_tokens=45)
+        log.record(OWNER, "read", target, "a"*32, count=2, first=5, last=6, enhanced=1,
+                   text="private content", issue="private content", total="private content")
+        log.record(OWNER, "error", issue=log.reason(RuntimeError("private content")))
+        results = monitor.events(OWNER)
+        self.assertEqual([e["kind"] for e in results], ["error", "read"])
+        self.assertIn("5–6", results[1]["detail"])
+        self.assertEqual(results[1]["run"], 42)
+        self.assertEqual(len(monitor.events(after=results[1]["id"])), 1)
+        self.assertNotIn(b"private content", log.log_file().read_bytes())
+        self.assertEqual(len(monitor.events()), 3)
+
+    def test_logging_failure_is_nonfatal(self):
+        with patch.object(log, "log_file", return_value=queue.queue_file().parent / "absent" / "events"):
+            log.record(OWNER, "worker")
+
+    def test_only_loopback_monitor_url_exposes_data(self):
+        with monitor.server() as http:
+            worker = threading.Thread(target=http.serve_forever, daemon=True)
+            worker.start()
+            try:
+                def request(path, headers=None):
+                    with closing(HTTPConnection(http.address, timeout=3)) as c:
+                        c.request("GET", path, headers=headers or {})
+                        response = c.getresponse()
+                        return response.status, response.read()
+                self.assertEqual(request("/")[0], 404)
+                self.assertEqual(request(http.base, {"Host": "bad.invalid"})[0], 403)
+                self.assertEqual(request(http.base)[0], 200)
+                self.assertEqual(request(http.base+"data?bad")[0], 404)
+                log.record(OWNER, "worker")
+                self.assertEqual(json.loads(request(http.base+"data")[1])["events"][0]["kind"], "worker")
+            finally:
+                http.shutdown()
+                worker.join(2)

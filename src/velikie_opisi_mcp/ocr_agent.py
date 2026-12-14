@@ -207,7 +207,7 @@ def array(raw):
     return rows
 
 
-def recognize(agent, batch):
+def recognize(agent, batch, report=None):
     targets = batch["target_image_ids"]
     ids = targets + ([batch["context_image_id"]] if batch.get("context_image_id") else [])
     scans = batch["images"]
@@ -229,7 +229,11 @@ def recognize(agent, batch):
         parts.extend([text(f"fdiid={scan['image_id']}"), image(scan["image_base64"])])
     raw = agent.ask(parts)
     if enhanced and (code := re.fullmatch(r"\x60{3}(?:js|javascript)\s+(.*?)\s*\x60{3}", raw, re.S | re.I)):
+        if report:
+            report("render")
         details = render(scans, code[1])
+        if report:
+            report("details" if details else "fallback", fragments=len(details))
         raw = agent.ask([text("Обработка завершена. Повтор недоступен. Верни итоговый JSON-массив."), *map(image, details)])
     rows = array(raw)
     groups = {i: [] for i in targets}

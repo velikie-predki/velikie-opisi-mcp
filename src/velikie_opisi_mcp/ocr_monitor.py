@@ -1,0 +1,191 @@
+"""Read-only local OCR monitor. No MCP requests, credentials or model access."""
+import argparse
+from contextlib import closing
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
+import json
+import secrets
+import sqlite3
+import time
+import webbrowser
+
+from . import antigravity_queue as queue
+from .ocr_events import log_file, target_name, reason, REASONS, STAGES
+
+
+def read(path, sql, params=()):
+    if not path.is_file():
+        return []
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=.25)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+            return []
+        return db.execute(sql, params).fetchall()
+
+
+def describe(stage, data):
+    parts = []
+    if "first" in data:
+        pages = str(data["first"])
+        if data["first"] != data["last"]:
+            pages += "–" + str(data["last"])
+        parts.append("Листы " + pages)
+    elif "count" in data:
+        parts.append(("Листов " if stage == "read" else "В очереди ") + str(data["count"]))
+    if "enhanced" in data:
+        parts.append("Увеличение разрешено" if data["enhanced"] else "Целые листы")
+    if "fragments" in data:
+        parts.append(f"Фрагментов {data['fragments']}")
+    if "recognized" in data and "total" in data:
+        parts.append(f"Принято {data['recognized']} из {data['total']}")
+    for key, label in (("result_rows", "Строк"), ("rejected", "Отклонено"), ("input_tokens", "Вход"),
+                       ("output_tokens", "Выход"), ("short", "5 ч"), ("weekly", "Неделя"), ("seconds", "Время")):
+        if key in data and (key != "rejected" or data[key]):
+            unit = "%" if key in ("short", "weekly") else " с" if key == "seconds" else ""
+            parts.append(f"{label} {data[key]}{unit}")
+    if data.get("retry_at"):
+        parts.append("Проверка " + datetime.fromtimestamp(data["retry_at"]).strftime("%d.%m %H:%M:%S"))
+    if data.get("issue"):
+        parts.append(REASONS[data["issue"]])
+    return " · ".join(parts)
+
+
+def events(owner="", after=0, limit=250):
+    rows = read(log_file(), "SELECT id,ts,owner,stage,data FROM events WHERE id>? " +
+                ("AND owner=? " if owner else "") + "ORDER BY id DESC LIMIT ?",
+                (after, owner, limit) if owner else (after, limit))
+    result = []
+    for number, ts, who, stage, raw in rows:
+        data = json.loads(raw)
+        result.append(dict(id=number, ts=ts, owner=who, stage=STAGES.get(stage, stage),
+                           kind="error" if stage == "error" or data.get("issue") else stage,
+                           detail=describe(stage, data), batch=data.get("batch"), name=data.get("object"),
+                           run=data.get("recognition_id")))
+    return result
+
+
+def describe_queue(owner, state, last):
+    jobs = state.get("jobs", [])
+    current = queue.job(state)
+    active = state.get("active") or {}
+    item = current or (jobs[-1] if jobs else {})
+    target = item.get("target") or {}
+    receipt = item.get("receipt") or {}
+    usage = receipt.get("total_usage") or {}
+    if not isinstance(usage, dict):
+        usage = {}
+    ts, stage, data = last or (0, "", {})
+    progress = data if stage == "read" else receipt
+    hold = state.get("hold")
+    retry = state.get("next_check_at")
+    if hold:
+        status = "Пауза · " + REASONS[reason(hold)]
+    elif not current:
+        status = "Завершено"
+    elif stage == "error":
+        status = STAGES[stage]
+    elif retry and retry > time.time():
+        status = STAGES.get(stage, "Ожидание") if stage != "stop" else "Ожидание"
+    elif stage and stage != "stop":
+        status = STAGES.get(stage, "В очереди")
+    else:
+        status = "Пачка открыта" if active else "В очереди"
+    levels = state.get("samples", {})
+    def remaining(key):
+        value = levels.get(key, {}).get("remaining")
+        return round(value * 100, 2) if isinstance(value, (int, float)) else None
+    return dict(owner=owner, name=target_name(target), run=target.get("recognition_id") or
+                data.get("recognition_id") or receipt.get("recognition_id"), status=status, hold=bool(hold),
+                active=bool(active), started=active.get("started_at"), retry=retry, batch=item.get("batch_id"),
+                updated=max(ts, active.get("started_at", 0), int(state.get("last_batch_at") or 0)),
+                count=len(jobs), done=sum(bool(j["done"]) for j in jobs),
+                recognized=progress.get("recognized"), total=progress.get("total"), rows=receipt.get("result_rows"),
+                incoming=usage.get("input_tokens"), outgoing=usage.get("output_tokens"),
+                short=remaining("gemini-5h"), weekly=remaining("gemini-weekly"))
+
+
+def snapshot(owner=""):
+    last = {who: (ts, stage, json.loads(data)) for who, ts, stage, data in read(log_file(),
+            "SELECT owner,ts,stage,data FROM events WHERE id IN (SELECT max(id) FROM events GROUP BY owner)")}
+    items = [describe_queue(who, json.loads(raw), last.get(who))
+             for who, raw in read(queue.queue_file(), "SELECT conversation,state FROM queue")]
+    items.sort(key=lambda item: (item["active"], item["updated"]), reverse=True)
+    return {"queues": items, "events": events(owner)}
+
+
+def tail(follow):
+    cursor = 0
+    while True:
+        for event in reversed(events(after=cursor)):
+            cursor = event["id"]
+            date = datetime.fromtimestamp(event["ts"]).strftime("%d.%m.%Y %H:%M:%S")
+            print(date, event["owner"][:8], event["name"] or "", event["stage"], event["detail"], flush=True)
+        if not follow:
+            return
+        time.sleep(2)
+
+
+class Monitor(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # Never log the private monitor URL.
+
+    def do_GET(self):
+        if self.headers.get("Host") != self.server.address:
+            return self.send_error(403)
+        route, _, owner = self.path.partition("?")
+        if route == self.server.base:
+            body = self.server.html
+            content_type = "text/html"
+        elif route == self.server.base + "data" and (not owner or queue.valid_conversation(owner)):
+            try:
+                body = json.dumps(snapshot(owner), ensure_ascii=False).encode()
+            except (sqlite3.Error, OSError, ValueError):
+                return self.send_error(503)
+            content_type = "application/json"
+        else:
+            return self.send_error(404)
+        self.server.seen = time.monotonic()
+        self.send_response(200)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                         "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Type", content_type + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def server():
+    http = ThreadingHTTPServer(("127.0.0.1", 0), Monitor)
+    http.address = "127.0.0.1:" + str(http.server_port)
+    http.base = "/" + secrets.token_urlsafe(24) + "/"
+    http.html = files(__package__).joinpath("ocr_monitor.html").read_bytes()
+    http.seen = time.monotonic()
+    http.timeout = 2
+    return http
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Локальный журнал распознавания ВО")
+    parser.add_argument("--tail", action="store_true", help="Наблюдать в терминале")
+    parser.add_argument("--once", action="store_true", help="Вывести последние события и завершить работу")
+    parser.add_argument("--no-browser", action="store_true", help="Показать локальный адрес без открытия вкладки")
+    args = parser.parse_args()
+    try:
+        if args.tail or args.once:
+            return tail(not args.once)
+        with server() as http:
+            url = "http://" + http.address + http.base
+            print(url, flush=True)
+            if not args.no_browser:
+                webbrowser.open(url)
+            while args.no_browser or time.monotonic() - http.seen < 300:
+                http.handle_request()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
