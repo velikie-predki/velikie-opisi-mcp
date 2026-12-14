@@ -65,16 +65,23 @@ def describe(stage, data):
     return " · ".join(parts)
 
 
-def events(owner="", after=0, limit=250):
+def monitor_name(name, labels):
+    label = labels.get(name)
+    return f"{name} · {label}" if label else name
+
+
+def events(owner="", after=0, limit=250, *, labels=None):
     rows = read(log_file(), "SELECT id,ts,owner,stage,data FROM events WHERE id>? " +
                 ("AND owner=? " if owner else "") + "ORDER BY id DESC LIMIT ?",
                 (after, owner, limit) if owner else (after, limit))
     result = []
+    labels = labels or {}
     for number, ts, who, stage, raw in rows:
         data = json.loads(raw)
         result.append(dict(id=number, ts=ts, owner=who, stage=STAGES.get(stage, stage),
                            kind="error" if stage == "error" or data.get("issue") else stage,
-                           detail=describe(stage, data), batch=data.get("batch"), name=data.get("object"),
+                           detail=describe(stage, data), batch=data.get("batch"),
+                           name=monitor_name(data.get("object"), labels.get(who, {})),
                            run=data.get("recognition_id")))
     return result
 
@@ -111,7 +118,8 @@ def describe_queue(owner, state, last):
     def remaining(key):
         value = levels.get(key, {}).get("remaining")
         return round(value * 100, 2) if isinstance(value, (int, float)) else None
-    return dict(owner=owner, name=target_name(target), run=target.get("recognition_id") or
+    return dict(owner=owner, name=monitor_name(target_name(target), state.get("monitor_labels", {})),
+                run=target.get("recognition_id") or
                 data.get("recognition_id") or receipt.get("recognition_id"), status=status, hold=bool(hold),
                 active=bool(active), started=active.get("started_at"), retry=retry, batch=item.get("batch_id"),
                 updated=max(ts, active.get("started_at", 0), int(state.get("last_batch_at") or 0)),
@@ -121,7 +129,7 @@ def describe_queue(owner, state, last):
                 short=remaining("gemini-5h"), weekly=remaining("gemini-weekly"))
 
 
-def snapshot(owner="", *, scoped=False):
+def snapshot(owner="", *, scoped=False, after=0):
     scope = " WHERE owner=?" if scoped else ""
     params = (owner,) if scoped else ()
     last = {who: (ts, stage, json.loads(data)) for who, ts, stage, data in read(log_file(),
@@ -129,16 +137,17 @@ def snapshot(owner="", *, scoped=False):
             " GROUP BY owner)", params)}
     rows = read(queue.queue_file(), "SELECT conversation,state FROM queue" +
                 (" WHERE conversation=?" if scoped else ""), params)
-    items = [describe_queue(who, json.loads(raw), last.get(who))
-             for who, raw in rows]
+    states = {who: json.loads(raw) for who, raw in rows}
+    items = [describe_queue(who, state, last.get(who)) for who, state in states.items()]
     items.sort(key=lambda item: (item["active"], item["updated"]), reverse=True)
-    return {"queues": items, "events": events(owner)}
+    labels = {who: state["monitor_labels"] for who, state in states.items() if state.get("monitor_labels")}
+    return {"queues": items, "events": events(owner, after, labels=labels)}
 
 
 def tail(follow):
     cursor = 0
     while True:
-        for event in reversed(events(after=cursor)):
+        for event in reversed(snapshot(after=cursor)["events"]):
             cursor = event["id"]
             date = datetime.fromtimestamp(event["ts"]).strftime("%d.%m.%Y %H:%M:%S")
             print(date, event["owner"][:8], event["name"] or "", event["stage"], event["detail"], flush=True)

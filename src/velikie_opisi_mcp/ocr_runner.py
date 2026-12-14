@@ -14,7 +14,7 @@ import time
 import uuid
 
 from . import antigravity_queue as queue, ocr_agent as ocr
-from .ocr_events import record, reason, quota_levels, run_for_batch
+from .ocr_events import record, reason, quota_levels, run_for_batch, target_name
 from .ocr_monitor import MonitorStartError, launch as launch_monitor
 
 DEFAULT_MODEL = "gemini-4-carbon"
@@ -55,7 +55,7 @@ def review_pending(receipt):
     return receipt.get("document_review_pending") or receipt.get("tree_review_pending")
 
 
-def prepare_runs(client, tasks, commands, choice, owner):
+def prepare_runs(client, tasks, commands, choice, owner, labels):
     """Resolve legacy commands exactly once, before anything enters the runnable queue."""
     choices = []
     restart = []
@@ -65,6 +65,12 @@ def prepare_runs(client, tasks, commands, choice, owner):
             raise ValueError("Для выбора укажите recognition_id из ответа choice_required")
         status = run_request(client, task, "status")
         task["recognition_id"] = status["recognition_id"]
+        if "object_label" in status:
+            label = status["object_label"] or {}
+            fields = ("cipher", "title") if task["dtype"] == 1 else ("cipher",)
+            parts = [label.get(field) for field in fields] if isinstance(label, dict) else []
+            labels[target_name(task)] = " · ".join(value.strip() for value in parts
+                                                  if isinstance(value, str) and value.strip())
         if choice == "review":
             if (task["dtype"] != 1 or not status.get("complete") or status.get("requires_restart")
                     or not (status.get("document_review") or status.get("tree_review"))):
@@ -174,6 +180,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
         raise ValueError("Invalid model ID")
     client = Client()
     notification_chat = None
+    labels = {}
     try:
         site = client.site
         if action == "cancel":
@@ -184,7 +191,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
                     raise ValueError("Очередь создана для другого сайта")
                 if state.get("cancelling"):
                     raise ValueError("Сначала повторите cancel до подтверждения отмены сайтом")
-            response = prepare_runs(client, tasks, commands, run_choice, conversation)
+            response = prepare_runs(client, tasks, commands, run_choice, conversation, labels)
             if response:
                 return response
             with queue.session(conversation) as state:
@@ -213,6 +220,8 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
         if tasks:
             if notification_chat:
                 state.setdefault("notification_chat", notification_chat)
+            if labels:
+                state.setdefault("monitor_labels", {}).update(labels)
             queue.enqueue(state, tasks)
             if run_choice == "review":
                 for item in state["jobs"]:

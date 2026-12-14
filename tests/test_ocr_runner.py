@@ -11,7 +11,7 @@ from unittest.mock import patch, Mock
 from PIL import Image
 from velikie_opisi_mcp import ocr_canvas
 
-from velikie_opisi_mcp import antigravity_queue as queue, ocr_agent as ocr, ocr_runner as runner, server
+from velikie_opisi_mcp import antigravity_queue as queue, ocr_agent as ocr, ocr_monitor, ocr_runner as runner, server
 
 
 OWNER = "12345678-1234-1234-1234-123456789000"
@@ -173,6 +173,25 @@ class ControllerTests(unittest.TestCase):
         self.enterContext(patch.object(ocr, "cli"))
         self.monitor = self.enterContext(patch.object(runner, "launch_monitor", return_value="http://127.0.0.1:1234/example/"))
         return self.enterContext(patch.object(runner.subprocess, "Popen"))
+
+    def test_monitor_labels_follow_the_object_without_becoming_ocr_arguments(self):
+        self.controls()
+        self.request.side_effect = [
+            dict(recognition_id=51, object_label={"cipher": "Архив ф.5 оп.2 д.7", "title": "Книга записей"}),
+            dict(recognition_id=52, object_label={"cipher": "Архив ф.5 оп.3"}),
+        ]
+        result = runner.control("start", OWNER, ["/recognize-inventory 12 dtype=1", "/recognize-inventory 13"])
+        target = result["current"]["target"]
+        self.assertEqual(target, {"inventory_id": 12, "dtype": 1, "jid": None, "recognition_id": 51})
+        runner.record(OWNER, "read", target)
+        snapshot = ocr_monitor.snapshot(OWNER, scoped=True)
+        expected = "Документ №12 · Архив ф.5 оп.2 д.7 · Книга записей"
+        self.assertEqual(snapshot["queues"][0]["name"], expected)
+        self.assertEqual(snapshot["events"][0]["name"], expected)
+        with queue.session(OWNER) as state:
+            state["jobs"][0]["done"] = True
+        self.assertEqual(ocr_monitor.snapshot(OWNER, scoped=True)["queues"][0]["name"], "Опись №13 · Архив ф.5 оп.3")
+        self.assertEqual(ocr_monitor.snapshot(OWNER, scoped=True)["events"][0]["name"], expected)
 
     def test_new_effort_requires_explicit_choice_and_preserves_paused_queue(self):
         spawn = self.controls()
