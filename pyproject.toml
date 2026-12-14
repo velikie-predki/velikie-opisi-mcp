@@ -20,6 +20,9 @@ velikie-opisi-antigravity-queue = "velikie_opisi_mcp.antigravity_queue:main"
 velikie-opisi-ocr-monitor = "velikie_opisi_mcp.ocr_monitor:main"
 velikie-opisi-setup = "velikie_opisi_mcp.setup:main"
 
+[project.gui-scripts]
+velikie-opisi-ocr-monitor-app = "velikie_opisi_mcp.ocr_monitor:app"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
@@ -28,6 +31,7 @@ velikie_opisi_mcp = ["ocr_monitor.html"]
 
 [tool.setuptools.data-files]
 "share/velikie-opisi-mcp" = ["GUIDE.md"]
+"share/velikie-opisi-mcp/systemd" = ["systemd/velikie-opisi-ocr-monitor.service"]
 "share/velikie-opisi-mcp/skills/recognize-inventory" = ["skills/recognize-inventory/SKILL.md"]
 "share/velikie-opisi-mcp/skills/vo_getlimits" = ["skills/vo_getlimits/SKILL.md"]
 "share/velikie-opisi-mcp/skills/codex" = ["skills/codex/hooks.json"]

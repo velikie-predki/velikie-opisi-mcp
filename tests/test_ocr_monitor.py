@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from velikie_opisi_mcp import antigravity_queue as queue
 from velikie_opisi_mcp import ocr_events as log, ocr_monitor as monitor
@@ -52,6 +53,29 @@ class MonitorTests(unittest.TestCase):
     def test_logging_failure_is_nonfatal(self):
         with patch.object(log, "log_file", return_value=queue.queue_file().parent / "absent" / "events"):
             log.record(OWNER, "worker")
+
+    def test_manual_start_and_stop_only_controls_its_viewer(self):
+        with queue.session(OWNER) as state:
+            queue.enqueue(state, queue.targets("/recognize-inventory 30"))
+        before = queue.queue_file().read_bytes()
+        with monitor.server(OWNER) as independent:
+            viewer = monitor.ManualMonitor()
+            self.addCleanup(viewer.stop)
+            self.assertIsNone(viewer.url)
+            url = viewer.start()
+            self.assertEqual(viewer.start(), url)
+            address = urlsplit(url)
+            with closing(HTTPConnection(address.netloc, timeout=3)) as connection:
+                connection.request("GET", address.path + "data")
+                reply = connection.getresponse()
+                self.assertEqual(reply.status, 200)
+                self.assertEqual(json.loads(reply.read())["queues"][0]["owner"], OWNER)
+            viewer.stop()
+            viewer.stop()
+            self.assertIsNone(viewer.url)
+            self.assertNotEqual(independent.socket.fileno(), -1)
+            self.assertEqual(queue.queue_file().read_bytes(), before)
+            self.assertNotEqual(viewer.start(), url)
 
     def test_only_loopback_monitor_url_exposes_data(self):
         with monitor.server() as http:

@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import sqlite3
@@ -214,13 +215,98 @@ def launch(conversation):
     return None
 
 
+class ManualMonitor:
+    """Only controls the dashboard owned by this application window."""
+
+    def __init__(self):
+        self.http = None
+        self.worker = None
+
+    @property
+    def url(self):
+        return "http://" + self.http.address + self.http.base if self.http else None
+
+    def start(self):
+        if self.http is None:
+            self.http = server()
+            self.worker = Thread(target=self.http.serve_forever, kwargs={"poll_interval": .1}, daemon=True)
+            self.worker.start()
+        return self.url
+
+    def stop(self):
+        if self.http is not None:
+            self.http.shutdown()
+            self.worker.join()
+            self.http.server_close()
+            self.http = self.worker = None
+
+
+def app():
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except ImportError:
+        raise SystemExit("Для окна управления установите Tkinter. Из терминала доступен --no-browser.") from None
+    try:
+        window = tk.Tk()
+    except tk.TclError:
+        raise SystemExit("Для окна управления нужен графический сеанс. Из терминала доступен --no-browser.") from None
+
+    monitor = ManualMonitor()
+    window.title("Монитор распознавания ВО")
+    window.resizable(False, False)
+    panel = ttk.Frame(window, padding=16)
+    panel.grid()
+    state = tk.StringVar(value="Монитор выключен")
+    address = tk.StringVar(value="")
+    ttk.Label(panel, textvariable=state).grid(row=0, columnspan=3, sticky="w")
+    ttk.Entry(panel, textvariable=address, state="readonly", width=60).grid(row=1, columnspan=3, sticky="ew", pady=(6, 10))
+
+    def refresh():
+        running = bool(monitor.url)
+        state.set("Монитор включён" if running else "Монитор выключен")
+        address.set(monitor.url or "")
+        start.configure(state="disabled" if running else "normal")
+        for button in (open_log, stop):
+            button.configure(state="normal" if running else "disabled")
+
+    def enable():
+        try:
+            monitor.start()
+        except OSError:
+            state.set("Не удалось включить монитор")
+            return
+        refresh()
+
+    def disable():
+        monitor.stop()
+        refresh()
+
+    start = ttk.Button(panel, text="Включить", command=enable)
+    open_log = ttk.Button(panel, text="Открыть журнал", command=lambda: webbrowser.open(monitor.url))
+    stop = ttk.Button(panel, text="Выключить", command=disable)
+    for column, button in enumerate((start, open_log, stop)):
+        button.grid(row=2, column=column, padx=3)
+    refresh()
+    try:
+        window.mainloop()
+    finally:
+        monitor.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Локальный журнал распознавания ВО")
     parser.add_argument("--tail", action="store_true", help="Наблюдать в терминале")
     parser.add_argument("--once", action="store_true", help="Вывести последние события и завершить работу")
     parser.add_argument("--no-browser", action="store_true", help="Показать локальный адрес без открытия вкладки")
     parser.add_argument("--conversation", help="Показать только очередь с указанным UUID")
+    parser.add_argument("--app", action="store_true", help="Открыть окно управления монитором")
+    parser.add_argument("--url-file", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.app:
+        if args.tail or args.once or args.no_browser or args.conversation or args.url_file:
+            parser.error("Запускайте --app без других параметров")
+        return app()
     if args.conversation and (not queue.valid_conversation(args.conversation) or args.tail or args.once):
         parser.error("Укажите UUID очереди для веб-монитора")
     try:
@@ -228,7 +314,11 @@ def main():
             return tail(not args.once)
         with server(args.conversation) as http:
             url = "http://" + http.address + http.base
-            print(url, flush=True)
+            if args.url_file:
+                with args.url_file.open("x", encoding="ascii") as address_file:
+                    address_file.write(url + "\n")
+            else:
+                print(url, flush=True)
             if not args.no_browser:
                 webbrowser.open(url)
             idle_timeout = 1800 if args.conversation else 300

@@ -1,0 +1,12 @@
+[Unit]
+Description=Velikie Opisi OCR monitor
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/env ${VO_MONITOR_PYTHON} -m velikie_opisi_mcp.ocr_monitor --no-browser --url-file %t/velikie-opisi-ocr-monitor/url
+Environment=VO_MONITOR_PYTHON=%h/.velikie-opisi-mcp/venv/bin/python
+EnvironmentFile=-%h/.config/velikie-opisi-mcp/monitor.env
+RuntimeDirectory=velikie-opisi-ocr-monitor
+RuntimeDirectoryMode=0700
+UMask=0077
+StandardOutput=null
