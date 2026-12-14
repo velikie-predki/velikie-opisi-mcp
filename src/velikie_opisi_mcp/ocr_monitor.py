@@ -273,13 +273,16 @@ class UserServiceMonitor:
     def stop(self):
         self._command("stop")
 
-    def _command(self, action):
+    def environment(self):
         env = {**os.environ, "XDG_RUNTIME_DIR": str(self.runtime)}
         # A remote desktop can have its own D-Bus session. Use the systemd user manager's bus.
         env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        return env
+
+    def _command(self, action):
         try:
             subprocess.run(["systemctl", "--user", action, self.name + ".service"], check=True,
-                           capture_output=True, timeout=8, env=env)
+                           capture_output=True, timeout=8, env=self.environment())
         except (OSError, subprocess.SubprocessError) as error:
             verb = "включить" if action == "start" else "выключить"
             raise OSError(f"Не удалось {verb} пользовательскую службу монитора.") from error

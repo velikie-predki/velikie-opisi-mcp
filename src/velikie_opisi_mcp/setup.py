@@ -12,7 +12,7 @@ from importlib import metadata
 from pathlib import Path
 
 from .credentials import DEFAULT_URL, CredentialStoreUnavailable, prompt_for_key, site_url
-
+from .monitor_setup import configure_monitor
 from .scan_skill import SCAN_SKILL, scan_skill_edits
 
 PACKAGE = "velikie-opisi-mcp"
@@ -22,11 +22,15 @@ CLIENTS = ("antigravity", "codex", "claude")
 
 
 def asset(relative: str) -> str:
-    source = Path(__file__).resolve().parents[2] / "skills" / relative
+    return package_asset(f"skills/{relative}")
+
+
+def package_asset(relative: str) -> str:
+    source = Path(__file__).resolve().parents[2] / relative
     if source.is_file():
         return source.read_text(encoding="utf-8")
     distribution = metadata.distribution(PACKAGE)
-    suffix = f"share/{PACKAGE}/skills/{relative}"
+    suffix = f"share/{PACKAGE}/{relative}"
     for file in distribution.files or ():
         if file.as_posix().endswith(suffix):
             return distribution.locate_file(file).read_text(encoding="utf-8")
@@ -187,6 +191,7 @@ def parse_args() -> argparse.Namespace:
     key = parser.add_mutually_exclusive_group()
     key.add_argument("--set-key", action="store_true", help="Enter or replace the saved key.")
     key.add_argument("--no-key", action="store_true", help="Skip the key prompt.")
+    parser.add_argument("--no-monitor", action="store_true", help="Skip OCR monitor setup and shortcuts.")
     parser.add_argument("--dry-run", action="store_true", help="List pending profile changes without writing files.")
     return parser.parse_args()
 
@@ -195,7 +200,9 @@ def main(args: argparse.Namespace | None = None, executable: Path | None = None)
     args = args or parse_args()
     try:
         url = site_url(args.url)
-        edits = configuration(Path.home(), executable or Path(sys.executable), tuple(args.client or CLIENTS), url)
+        home = Path.home()
+        executable = executable or Path(sys.executable)
+        edits = configuration(home, executable, tuple(args.client or CLIENTS), url)
         for path, data in edits.items():
             if not args.dry_run:
                 replace_file(path, data)
@@ -207,6 +214,9 @@ def main(args: argparse.Namespace | None = None, executable: Path | None = None)
                 if args.set_key:
                     sys.exit(str(exc))
                 print(exc, file=sys.stderr)
+        if not args.dry_run and not args.no_monitor:
+            configure_monitor(home, executable,
+                              lambda: package_asset("systemd/velikie-opisi-ocr-monitor.service"), replace_file)
     except (OSError, TypeError, ValueError) as exc:
         sys.exit(str(exc))
     if not edits:
