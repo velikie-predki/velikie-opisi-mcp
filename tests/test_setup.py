@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from velikie_opisi_mcp.ocr_notifications import SIDECAR
 from velikie_opisi_mcp.setup import CLIENTS, SERVER, configuration, replace_file
 
 
@@ -20,12 +21,16 @@ class SetupTests(unittest.TestCase):
 
     def test_fresh_profiles_and_repeat_install(self):
         edits = configuration(self.home, self.python, CLIENTS, self.url)
-        self.assertEqual(len(edits), 19)
+        self.assertEqual(len(edits), 21)
         self.assertEqual(list(self.home.iterdir()), [])
         ag = self.home / ".gemini" / "config"
         self.assertEqual(SERVER, "velikie-opisi-public")
         self.assertEqual(json.loads(edits[ag / "mcp_config.json"])["mcpServers"][SERVER]["command"], str(self.python))
         self.assertIn("PreInvocation", json.loads(edits[ag / "hooks.json"])["velikie-opisi-queue"])
+        self.assertTrue(json.loads(edits[ag / "config.json"])["sidecars"][SIDECAR]["enabled"])
+        sidecar = json.loads(edits[ag / "sidecars" / SIDECAR / "sidecar.json"])
+        self.assertEqual(sidecar["command"], str(self.python))
+        self.assertEqual(sidecar["args"], ["-m", "velikie_opisi_mcp.ocr_notifications"])
         self.assertIn(b"velikie_opisi_mcp.antigravity_queue", edits[ag / "skills/recognize-inventory/SKILL.md"])
         codex = self.home / ".codex"
         server = tomllib.loads(edits[codex / "config.toml"].decode())["mcp_servers"][SERVER]
@@ -39,6 +44,13 @@ class SetupTests(unittest.TestCase):
             self.assertNotIn(b"test-token", content)
             replace_file(path, content)
         self.assertEqual(configuration(self.home, self.python, CLIENTS, self.url), {})
+
+    def test_preserves_explicitly_disabled_notification_sidecar(self):
+        profile = self.home / ".gemini/config/config.json"
+        profile.parent.mkdir(parents=True)
+        current = {"sidecars": {SIDECAR: {"enabled": False}, "another": {"enabled": True}}}
+        profile.write_text(json.dumps(current), encoding="utf-8")
+        self.assertNotIn(profile, configuration(self.home, self.python, ("antigravity",), self.url))
 
     def test_existing_servers_and_other_hooks_are_preserved(self):
         claude = self.home / ".claude.json"

@@ -152,6 +152,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
     if model and model_fields(model).get("model") != model:
         raise ValueError("Invalid model ID")
     client = Client()
+    notification_chat = None
     try:
         site = client.site
         if action == "cancel":
@@ -166,6 +167,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
             if response:
                 return response
             with queue.session(conversation) as state:
+                notification_chat = state.get("notification_chat")
                 current = queue.job(state)
                 if current:
                     bind_saved_run(conversation, current, required=False)
@@ -185,6 +187,8 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
         if state.get("cancelling") and action != "status":
             raise ValueError("Повторите cancel до подтверждения отмены сайтом")
         if tasks:
+            if notification_chat:
+                state.setdefault("notification_chat", notification_chat)
             queue.enqueue(state, tasks)
             if queue.job(state) and queue.job(state)["target"] == tasks[0]:
                 state["hold"] = None

@@ -179,7 +179,7 @@ class ControllerTests(unittest.TestCase):
         old = dict(recognition_id=51, recognized=10, total=136, effort="low")
         self.request.return_value = old
         with queue.session(OWNER) as state:
-            state.update(site="test", hold="paused_by_user", effort="low")
+            state.update(site="test", hold="paused_by_user", effort="low", notification_chat=OWNER)
             queue.enqueue(state, queue.targets("/recognize-inventory 12 dtype=1 recognition_id=51"))
             queue.job(state)["receipt"] = old
         prompt = runner.control("start", OWNER, ["/recognize-inventory 12 dtype=1"], "medium")
@@ -201,6 +201,7 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(state["hold"], "paused_by_user")
         with queue.session(fresh["conversation"]) as state:
             self.assertEqual(state["effort"], "medium")
+            self.assertEqual(state["notification_chat"], OWNER)
         spawn.assert_called_once()
 
     def test_open_monitor_without_starting_worker_or_contacting_site(self):

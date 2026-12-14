@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .credentials import DEFAULT_URL, CredentialStoreUnavailable, prompt_for_key, site_url
 from .monitor_setup import configure_monitor
+from .ocr_notifications import SIDECAR
 from .scan_skill import SCAN_SKILL, scan_skill_edits
 
 PACKAGE = "velikie-opisi-mcp"
@@ -133,6 +134,17 @@ def configuration(home: Path, executable: Path, clients: tuple[str, ...], url: s
         profile = home / ".gemini" / "config"
         edits[profile / "mcp_config.json"] = json_server(profile / "mcp_config.json", server)
         edits[profile / "hooks.json"] = antigravity_hooks(profile / "hooks.json", python)
+        config = profile / "config.json"
+        settings = read_json(config)
+        sidecar = settings.setdefault("sidecars", {}).setdefault(SIDECAR, {})
+        if "enabled" not in sidecar:
+            sidecar["enabled"] = True
+            edits[config] = json_bytes(settings)
+        edits[profile / "sidecars" / SIDECAR / "sidecar.json"] = json_bytes({
+            "display_name": "Великие описи: завершение распознавания",
+            "command": python,
+            "args": ["-m", "velikie_opisi_mcp.ocr_notifications"],
+        })
         for name, module, placeholder in (
             ("recognize-inventory", "antigravity_queue", "velikie-opisi-antigravity-queue"),
             ("vo_getlimits", "antigravity_usage", "velikie-opisi-antigravity-usage"),

@@ -1,14 +1,18 @@
 import json
 import os
+import socket
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from velikie_opisi_mcp import antigravity_queue as queue
 from velikie_opisi_mcp import antigravity_retention as retention
+from velikie_opisi_mcp import ocr_notifications as notifications
 
 
 UUID = "12345678-abcd-ef01-2345-6789abcdef01"
@@ -84,6 +88,64 @@ class AntigravityQueueTests(unittest.TestCase):
                              "hookEventName": "PreInvocation", "invocationNum": 0,
                              "lastUserInput": f"{marker}:{UUID}\nretry_at={NOW + 60}"}
                     self.assertEqual(queue.hook(event), {"terminationBehavior": "terminate"})
+
+    def test_completion_notification_survives_closed_app_and_excludes_previous_round(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(Path, "home", return_value=Path(work)):
+            transcript = Path(work) / f".gemini/antigravity/brain/{UUID}/.system_generated/logs/transcript.jsonl"
+            queue.hook({"hookEventName": "PreInvocation", "conversationId": UUID,
+                        "transcriptPath": str(transcript), "lastUserInput": "/recognize-inventory 50"})
+            with queue.session(UUID) as state:
+                queue.enqueue(state, queue.targets("/recognize-inventory 50\n/recognize-inventory 51"))
+                task = queue.claim(state, NOW, quotas())
+                state["jobs"][0]["receipt"] = dict(complete=True, recognized=4, result_rows=10)
+                queue.finish(state, task["ticket"], "complete", NOW)
+            with closing(sqlite3.connect(queue.queue_file())) as db, patch.object(notifications, "send") as send:
+                notifications.initialize(db)
+                notifications.deliver(db)
+                send.assert_not_called()
+                with queue.session(UUID) as state:
+                    task = queue.claim(state, NOW + 61, quotas())
+                    state["jobs"][1]["receipt"] = dict(complete=True, tree_review_pending=True)
+                    queue.finish(state, task["ticket"], "more", NOW + 61)
+                notifications.deliver(db)
+                send.assert_not_called()
+                with queue.session(UUID) as state:
+                    task = queue.claim(state, NOW + 122, quotas())
+                    state["jobs"][1]["receipt"] = dict(complete=True, recognized=3, result_rows=6)
+                    queue.finish(state, task["ticket"], "complete", NOW + 122)
+                notifications.deliver(db)
+                notifications.deliver(db)
+                send.assert_called_once_with(UUID, "Очередь распознавания завершена. Обработано объектов: 2, листов: 7, строк: 16.")
+                with queue.session(UUID) as state:
+                    queue.enqueue(state, queue.targets("/recognize-inventory 52"))
+                    state["jobs"][-1].update(done=True, cancelled=True)
+                notifications.deliver(db)
+                send.assert_called_once()
+
+    def test_notification_uses_local_event_and_retries_only_ready_report(self):
+        with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.settimeout(2)
+            endpoint = Path(work) / "endpoint"
+            endpoint.write_text(f"{listener.getsockname()[1]} example", encoding="ascii")
+            notifications.wake(endpoint)
+            self.assertEqual(listener.recv(128), b"example")
+        with closing(sqlite3.connect(":memory:")) as db:
+            with db:
+                notifications.enqueue(db, UUID, [{"receipt": {"complete": True}}])
+            with patch.object(notifications.time, "time", return_value=NOW), \
+                    patch.object(notifications, "send", side_effect=OSError) as send:
+                self.assertEqual(notifications.deliver(db), NOW + 600)
+                self.assertEqual(notifications.deliver(db), NOW + 600)
+                send.assert_called_once()
+            with patch.object(notifications.time, "time", return_value=NOW + 600), \
+                    patch.object(notifications.shutil, "which", return_value="agentapi"), \
+                    patch.object(notifications.subprocess, "run") as run:
+                self.assertIsNone(notifications.deliver(db))
+                args = run.call_args.args[0]
+                self.assertEqual(args[:2], ["agentapi", "send-message"])
+                self.assertEqual(args[-2], UUID)
+                self.assertNotIn("--as-user", args)
 
     def test_quota_stop_retains_checkpoint_and_uses_server_reset(self):
         queue.enqueue(self.state, queue.targets("/recognize-inventory 2"))

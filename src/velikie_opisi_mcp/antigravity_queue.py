@@ -15,8 +15,10 @@ from datetime import datetime
 from pathlib import Path
 
 if __package__:
+    from . import ocr_notifications
     from .antigravity_usage import antigravity_surface, app_quota, valid_conversation
 else:
+    import ocr_notifications
     from antigravity_usage import antigravity_surface, app_quota, valid_conversation
 
 
@@ -44,17 +46,24 @@ def session(conversation: str):
         raise ValueError("Invalid Antigravity conversation ID")
     path = queue_file()
     path.parent.mkdir(parents=True, exist_ok=True)
+    notify = False
     with closing(sqlite3.connect(path, timeout=5)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS queue (conversation TEXT PRIMARY KEY, state TEXT NOT NULL)")
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT state FROM queue WHERE conversation = ?", (conversation,)).fetchone()
         state = json.loads(row[0]) if row else {"jobs": [], "active": None, "hold": None, "samples": {}}
         before = json.dumps(state)
+        had_pending = job(state) is not None
         yield state
         after = json.dumps(state)
         if after != before:
             db.execute("INSERT INTO queue VALUES (?, ?) ON CONFLICT(conversation) DO UPDATE SET state=excluded.state",
                        (conversation, after))
+            chat = state.get("notification_chat")
+            if had_pending and valid_conversation(chat) and not state["active"] and job(state) is None:
+                notify = ocr_notifications.enqueue(db, chat, state["jobs"][state.get("notification_start", 0):])
+    if notify:
+        ocr_notifications.wake(path.with_suffix(".notify"))
 
 
 def targets(message: object) -> list[dict]:
@@ -108,6 +117,7 @@ def enqueue(state: dict, jobs: list[dict]) -> int:
         return (target["inventory_id"], target["dtype"], target.get("jid"), target.get("recognition_id"))
 
     existing = {identity(j["target"]) for j in state["jobs"]}
+    first = len(state["jobs"]) if job(state) is None else None
     count = 0
     for target in jobs:
         key = identity(target)
@@ -116,6 +126,8 @@ def enqueue(state: dict, jobs: list[dict]) -> int:
         existing.add(key)
         state["jobs"].append({"target": target, "done": False, "batch_id": None})
         count += 1
+    if count and first is not None:
+        state["notification_start"] = first
     return count
 
 
@@ -331,6 +343,8 @@ def hook(payload: dict) -> dict:
         with session(conversation) as state:
             checked_early = (payload.get("invocationNum") == 0 and scheduled and not state["active"]
                              and not state["hold"] and job(state) and time.time() < state.get("next_check_at", 0))
+            if pending and not payload.get("invocationNum"):
+                state["notification_chat"] = conversation
         if checked_early:
             return {"terminationBehavior": "terminate"}
         if pending and not payload.get("invocationNum"):
