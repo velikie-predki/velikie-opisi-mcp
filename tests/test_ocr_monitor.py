@@ -79,7 +79,8 @@ class MonitorTests(unittest.TestCase):
 
     def test_desktop_controls_the_installed_user_service(self):
         runtime = queue.queue_file().parent
-        with patch.dict("os.environ", {"XDG_RUNTIME_DIR": str(runtime), "DBUS_SESSION_BUS_ADDRESS": "desktop-bus"}):
+        with patch.object(monitor.os, "getuid", return_value=1000, create=True), patch.dict(
+                "os.environ", {"XDG_RUNTIME_DIR": str(runtime), "DBUS_SESSION_BUS_ADDRESS": "desktop-bus"}):
             viewer = monitor.UserServiceMonitor()
             viewer.url_file.parent.mkdir()
             address = "http://127.0.0.1:1234/" + "a" * 32 + "/"
@@ -101,6 +102,17 @@ class MonitorTests(unittest.TestCase):
                 self.assertIsNone(viewer.url)
             self.assertEqual(calls, [["systemctl", "--user", verb, "velikie-opisi-ocr-monitor.service"]
                                      for verb in ("start", "stop")])
+
+    def test_desktop_runtime_without_manager_uses_standard_runtime(self):
+        desktop = queue.queue_file().parent / "desktop"
+        standard = Path("/run/user/1000")
+        with patch.object(monitor.os, "getuid", return_value=1000, create=True), patch.dict(
+                "os.environ", {"XDG_RUNTIME_DIR": str(desktop), "DBUS_SESSION_BUS_ADDRESS": "desktop-bus"}):
+            with patch.object(Path, "is_socket", autospec=True, side_effect=lambda path: path == standard / "systemd/private"):
+                viewer = monitor.UserServiceMonitor()
+            self.assertEqual(viewer.url_file, standard / monitor.UserServiceMonitor.name / "url")
+            self.assertEqual(viewer.environment()["XDG_RUNTIME_DIR"], str(standard))
+            self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", viewer.environment())
 
     def test_only_loopback_monitor_url_exposes_data(self):
         with monitor.server() as http:

@@ -16,6 +16,7 @@ class MonitorSetupTests(unittest.TestCase):
         self.home = Path(directory)
         self.python = self.home / "OCR Tools" / "python"
         self.enterContext(patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.home / "run")}, clear=True))
+        self.enterContext(patch.object(os, "getuid", return_value=1000, create=True))
         self.enterContext(patch.object(Path, "home", return_value=self.home))
 
     def configure(self):

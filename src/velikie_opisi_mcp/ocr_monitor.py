@@ -250,7 +250,11 @@ class UserServiceMonitor:
     name = "velikie-opisi-ocr-monitor"
 
     def __init__(self):
-        self.runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+        standard = Path(f"/run/user/{os.getuid()}")
+        self.runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or standard)
+        manager_socket = "systemd/private"
+        if not (self.runtime / manager_socket).is_socket() and (standard / manager_socket).is_socket():
+            self.runtime = standard
         self.url_file = self.runtime / self.name / "url"
 
     @property
