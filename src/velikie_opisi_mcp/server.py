@@ -472,7 +472,7 @@ async def _inventory_recognition(inventory_id: int, action: str, *, dtype: int =
 
 @app.tool(annotations=WRITE)
 def inventory_recognition_queue(
-    action: Literal["start", "one", "status", "pause", "resume", "cancel"],
+    action: Literal["start", "one", "status", "pause", "resume", "cancel", "monitor"],
     conversation: Annotated[str, Field(pattern=r"^[a-fA-F0-9-]{36}$")] | None = None,
     commands: list[str] | None = None,
     effort: Literal["minimal", "low", "medium", "high", "xhigh", "max"] | None = None,
@@ -487,6 +487,8 @@ def inventory_recognition_queue(
     Только по прямому указанию владельца. Принятые листы сохраняются. pause допускает resume.
     one — одна пачка. В App укажите UUID управляющей беседы. Вне App сохраните возвращённый
     conversation для status, pause и resume. model применяется только к отдельным заданиям.
+    Сразу выведите в чате monitor_url при started=true. Адрес доступен на машине очереди.
+    monitor — получить новую ссылку на монитор указанной очереди.
     """
     from .ocr_runner import control
     return control(action, conversation, commands, effort, model, run_choice, recognition_id)

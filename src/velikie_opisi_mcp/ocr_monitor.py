@@ -1,12 +1,18 @@
 """Read-only local OCR monitor. No MCP requests, credentials or model access."""
 import argparse
-from contextlib import closing
+from concurrent.futures import Future
+from contextlib import closing, suppress
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 import json
+import os
+import re
 import secrets
 import sqlite3
+import subprocess
+import sys
+from threading import Thread
 import time
 import webbrowser
 
@@ -106,11 +112,16 @@ def describe_queue(owner, state, last):
                 short=remaining("gemini-5h"), weekly=remaining("gemini-weekly"))
 
 
-def snapshot(owner=""):
+def snapshot(owner="", *, scoped=False):
+    scope = " WHERE owner=?" if scoped else ""
+    params = (owner,) if scoped else ()
     last = {who: (ts, stage, json.loads(data)) for who, ts, stage, data in read(log_file(),
-            "SELECT owner,ts,stage,data FROM events WHERE id IN (SELECT max(id) FROM events GROUP BY owner)")}
+            "SELECT owner,ts,stage,data FROM events WHERE id IN (SELECT max(id) FROM events" + scope +
+            " GROUP BY owner)", params)}
+    rows = read(queue.queue_file(), "SELECT conversation,state FROM queue" +
+                (" WHERE conversation=?" if scoped else ""), params)
     items = [describe_queue(who, json.loads(raw), last.get(who))
-             for who, raw in read(queue.queue_file(), "SELECT conversation,state FROM queue")]
+             for who, raw in rows]
     items.sort(key=lambda item: (item["active"], item["updated"]), reverse=True)
     return {"queues": items, "events": events(owner)}
 
@@ -139,8 +150,11 @@ class Monitor(BaseHTTPRequestHandler):
             body = self.server.html
             content_type = "text/html"
         elif route == self.server.base + "data" and (not owner or queue.valid_conversation(owner)):
+            scoped = self.server.conversation is not None
+            if scoped and owner and owner != self.server.conversation:
+                return self.send_error(404)
             try:
-                body = json.dumps(snapshot(owner), ensure_ascii=False).encode()
+                body = json.dumps(snapshot(self.server.conversation or owner, scoped=scoped), ensure_ascii=False).encode()
             except (sqlite3.Error, OSError, ValueError):
                 return self.send_error(503)
             content_type = "application/json"
@@ -159,8 +173,9 @@ class Monitor(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def server():
+def server(conversation=None):
     http = ThreadingHTTPServer(("127.0.0.1", 0), Monitor)
+    http.conversation = conversation
     http.address = "127.0.0.1:" + str(http.server_port)
     http.base = "/" + secrets.token_urlsafe(24) + "/"
     http.html = files(__package__).joinpath("ocr_monitor.html").read_bytes()
@@ -169,21 +184,55 @@ def server():
     return http
 
 
+def launch(conversation):
+    """Return a scoped URL once the detached monitor is listening."""
+    command = [sys.executable, "-m", "velikie_opisi_mcp.ocr_monitor", "--conversation", conversation, "--no-browser"]
+    try:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                start_new_session=os.name != "nt",
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    except OSError:
+        return None
+
+    ready = Future()
+
+    def read_address():
+        with proc.stdout as output:
+            ready.set_result(output.readline(120).strip().decode("ascii", errors="replace"))
+        proc.wait()
+
+    Thread(target=read_address, daemon=True).start()
+    try:
+        address = ready.result(timeout=5)
+        if re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/[A-Za-z0-9_-]{32}/", address) and proc.poll() is None:
+            return address
+    except TimeoutError:
+        pass
+    with suppress(OSError):
+        if proc.poll() is None:
+            proc.terminate()
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description="Локальный журнал распознавания ВО")
     parser.add_argument("--tail", action="store_true", help="Наблюдать в терминале")
     parser.add_argument("--once", action="store_true", help="Вывести последние события и завершить работу")
     parser.add_argument("--no-browser", action="store_true", help="Показать локальный адрес без открытия вкладки")
+    parser.add_argument("--conversation", help="Показать только очередь с указанным UUID")
     args = parser.parse_args()
+    if args.conversation and (not queue.valid_conversation(args.conversation) or args.tail or args.once):
+        parser.error("Укажите UUID очереди для веб-монитора")
     try:
         if args.tail or args.once:
             return tail(not args.once)
-        with server() as http:
+        with server(args.conversation) as http:
             url = "http://" + http.address + http.base
             print(url, flush=True)
             if not args.no_browser:
                 webbrowser.open(url)
-            while args.no_browser or time.monotonic() - http.seen < 300:
+            idle_timeout = 1800 if args.conversation else 300
+            while (args.no_browser and not args.conversation) or time.monotonic() - http.seen < idle_timeout:
                 http.handle_request()
     except KeyboardInterrupt:
         pass

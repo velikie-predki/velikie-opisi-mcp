@@ -158,6 +158,7 @@ class ControllerTests(unittest.TestCase):
         self.client.site = "test"
         self.enterContext(patch("velikie_opisi_mcp.client.Client", return_value=self.client))
         self.enterContext(patch.object(ocr, "cli"))
+        self.monitor = self.enterContext(patch.object(runner, "launch_monitor", return_value="http://127.0.0.1:1234/example/"))
         return self.enterContext(patch.object(runner.subprocess, "Popen"))
 
     def test_new_effort_requires_explicit_choice_and_preserves_paused_queue(self):
@@ -173,10 +174,13 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("recognition_id=51", prompt["commands"][0])
         self.assertTrue(runner.control("resume", OWNER, effort="medium")["choice_required"])
         spawn.assert_not_called()
+        self.monitor.assert_not_called()
         self.request.side_effect = [old, dict(source_recognition_id=51, recognition_id=52)]
         fresh = runner.control("start", OWNER, prompt["commands"], "medium", run_choice="new")
         self.assertNotEqual(fresh["conversation"], OWNER)
         self.assertEqual(fresh["current"]["target"]["recognition_id"], 52)
+        self.assertEqual(fresh["monitor_url"], self.monitor.return_value)
+        self.monitor.assert_called_once_with(fresh["conversation"])
         self.assertIsNone(fresh["last_receipt"])
         self.assertEqual(self.request.call_args.args[0]["action"], "restart")
         with queue.session(OWNER) as state:
@@ -185,6 +189,15 @@ class ControllerTests(unittest.TestCase):
         with queue.session(fresh["conversation"]) as state:
             self.assertEqual(state["effort"], "medium")
         spawn.assert_called_once()
+
+    def test_open_monitor_without_starting_worker_or_contacting_site(self):
+        spawn = self.controls()
+        self.enqueue("/recognize-inventory 12 dtype=1 recognition_id=51")
+        result = runner.control("monitor", OWNER)
+        self.assertEqual(result, {"conversation": OWNER, "monitor_url": self.monitor.return_value})
+        self.monitor.assert_called_once_with(OWNER)
+        spawn.assert_not_called()
+        self.request.assert_not_called()
 
     def test_continue_from_site_and_cancel_are_bound_to_exact_id(self):
         self.controls()

@@ -72,3 +72,30 @@ class MonitorTests(unittest.TestCase):
             finally:
                 http.shutdown()
                 worker.join(2)
+
+    def test_queue_link_cannot_read_other_queues(self):
+        other = OWNER[::-1]
+        for owner in (OWNER, other):
+            with queue.session(owner) as state:
+                queue.enqueue(state, queue.targets("/recognize-inventory 30"))
+            log.record(owner, "worker")
+        with monitor.server(OWNER) as http:
+            worker = threading.Thread(target=http.serve_forever, daemon=True)
+            worker.start()
+            try:
+                def request(suffix):
+                    with closing(HTTPConnection(http.address, timeout=3)) as connection:
+                        connection.request("GET", http.base + suffix)
+                        reply = connection.getresponse()
+                        return reply.status, reply.read()
+
+                for suffix in ("data", "data?" + OWNER):
+                    status, body = request(suffix)
+                    self.assertEqual(status, 200)
+                    data = json.loads(body)
+                    self.assertEqual([row["owner"] for row in data["queues"]], [OWNER])
+                    self.assertEqual([row["owner"] for row in data["events"]], [OWNER])
+                self.assertEqual(request("data?" + other)[0], 404)
+            finally:
+                http.shutdown()
+                worker.join(2)
