@@ -2,6 +2,8 @@ from contextlib import closing
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import threading
 import unittest
@@ -76,6 +78,25 @@ class MonitorTests(unittest.TestCase):
             self.assertNotEqual(independent.socket.fileno(), -1)
             self.assertEqual(queue.queue_file().read_bytes(), before)
             self.assertNotEqual(viewer.start(), url)
+
+    def test_launch_accepts_slow_startup_before_new_deadline(self):
+        address = "http://127.0.0.1:1234/" + "a" * 32 + "/"
+        process = subprocess.Popen(
+            [sys.executable, "-c", f"import time; time.sleep(5.2); print({address!r}, flush=True); time.sleep(30)"],
+            stdout=subprocess.PIPE,
+        )
+        try:
+            with patch.object(monitor.subprocess, "Popen", return_value=process):
+                self.assertEqual(monitor.launch(OWNER), address)
+        finally:
+            process.terminate()
+            process.wait(timeout=3)
+
+    def test_launch_reports_startup_failure(self):
+        with patch.object(monitor.subprocess, "Popen", side_effect=OSError("private command")):
+            with self.assertRaises(monitor.MonitorStartError) as error:
+                monitor.launch(OWNER)
+        self.assertNotIn("private command", str(error.exception))
 
     def test_desktop_controls_the_installed_user_service(self):
         runtime = queue.queue_file().parent

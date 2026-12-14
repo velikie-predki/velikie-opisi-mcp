@@ -22,6 +22,11 @@ from .ocr_events import log_file, target_name, reason, REASONS, STAGES
 
 
 MONITOR_ADDRESS = re.compile(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/[A-Za-z0-9_-]{32}/")
+MONITOR_START_TIMEOUT = 15
+
+
+class MonitorStartError(RuntimeError):
+    pass
 
 
 def read(path, sql, params=()):
@@ -195,27 +200,36 @@ def launch(conversation):
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 start_new_session=os.name != "nt",
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-    except OSError:
-        return None
+    except OSError as exc:
+        raise MonitorStartError("Не удалось запустить процесс монитора") from exc
 
     ready = Future()
 
     def read_address():
-        with proc.stdout as output:
-            ready.set_result(output.readline(120).strip().decode("ascii", errors="replace"))
-        proc.wait()
+        try:
+            with proc.stdout as output:
+                address = output.readline(120).strip().decode("ascii", errors="replace")
+        except OSError as exc:
+            ready.set_exception(exc)
+        else:
+            ready.set_result(address)
+        finally:
+            proc.wait()
 
     Thread(target=read_address, daemon=True).start()
     try:
-        address = ready.result(timeout=5)
+        address = ready.result(timeout=MONITOR_START_TIMEOUT)
         if MONITOR_ADDRESS.fullmatch(address) and proc.poll() is None:
             return address
+        error = "Процесс монитора завершился или вернул неверный адрес"
     except TimeoutError:
-        pass
+        error = f"Монитор не открыл локальный порт за {MONITOR_START_TIMEOUT} секунд"
+    except OSError:
+        error = "Не удалось получить адрес от процесса монитора"
     with suppress(OSError):
         if proc.poll() is None:
             proc.terminate()
-    return None
+    raise MonitorStartError(error)
 
 
 class ManualMonitor:

@@ -489,6 +489,7 @@ def inventory_recognition_queue(
     conversation для status, pause и resume. model применяется только к отдельным заданиям.
     Сразу выведите в чате monitor_url при started=true. Адрес доступен на машине очереди.
     monitor — получить новую ссылку на монитор указанной очереди.
+    При monitor_error запуск очереди сохраняется. Получите ссылку отдельным действием monitor.
     """
     from .ocr_runner import control
     return control(action, conversation, commands, effort, model, run_choice, recognition_id)

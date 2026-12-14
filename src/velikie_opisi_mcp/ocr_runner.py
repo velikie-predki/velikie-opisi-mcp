@@ -15,9 +15,16 @@ import uuid
 
 from . import antigravity_queue as queue, ocr_agent as ocr
 from .ocr_events import record, reason, quota_levels, run_for_batch
-from .ocr_monitor import launch as launch_monitor
+from .ocr_monitor import MonitorStartError, launch as launch_monitor
 
 DEFAULT_MODEL = "gemini-4-carbon"
+
+
+def monitor_link(conversation):
+    try:
+        return {"monitor_url": launch_monitor(conversation)}
+    except MonitorStartError as exc:
+        return {"monitor_error": str(exc)}
 
 
 def command_for(target):
@@ -146,7 +153,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
         with queue.session(conversation) as state:
             if not state["jobs"]:
                 raise ValueError("Очередь не найдена")
-        return dict(conversation=conversation, monitor_url=launch_monitor(conversation))
+        return dict(conversation=conversation, **monitor_link(conversation))
     from .client import Client
     from .antigravity_usage import model_fields
     if model and model_fields(model).get("model") != model:
@@ -234,7 +241,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
         import threading
         threading.Thread(target=proc.wait, daemon=True).start()
         result["started"] = True
-        result["monitor_url"] = launch_monitor(conversation)
+        result.update(monitor_link(conversation))
     return result
 
 

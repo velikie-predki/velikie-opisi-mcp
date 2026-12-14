@@ -213,6 +213,16 @@ class ControllerTests(unittest.TestCase):
         spawn.assert_not_called()
         self.request.assert_not_called()
 
+    def test_monitor_failure_is_reported_without_failing_queue_start(self):
+        spawn = self.controls()
+        self.request.return_value = dict(recognition_id=51)
+        self.monitor.side_effect = runner.MonitorStartError("startup timed out")
+        result = runner.control("start", OWNER, ["/recognize-inventory 12 recognition_id=51"])
+        self.assertTrue(result["started"])
+        self.assertEqual(result["monitor_error"], "startup timed out")
+        self.assertEqual(runner.control("monitor", OWNER)["monitor_error"], "startup timed out")
+        spawn.assert_called_once()
+
     def test_continue_from_site_and_cancel_are_bound_to_exact_id(self):
         self.controls()
         commands = ["/recognize-inventory 12 dtype=1 recognition_id=51 sheets=30,31 resume=1",
