@@ -470,6 +470,23 @@ async def _inventory_recognition(inventory_id: int, action: str, *, dtype: int =
         await sleep(delay)
 
 
+@app.tool(annotations=WRITE)
+def inventory_recognition_queue(
+    action: Literal["start", "one", "status", "pause", "resume"],
+    conversation: Annotated[str, Field(pattern=r"^[a-fA-F0-9-]{36}$")] | None = None,
+    commands: list[str] | None = None,
+    effort: Literal["minimal", "low", "medium", "high", "xhigh", "max"] | None = None,
+    model: str | None = None,
+) -> dict:
+    """Личная очередь OCR через установленный Antigravity CLI. Только по команде владельца подписки.
+    start — запустить или дополнить очередь строками /recognize-inventory из команды сайта.
+    one — одна пачка. В App укажите UUID управляющей беседы. Вне App сохраните возвращённый
+    conversation для status, pause и resume. model применяется только к отдельным заданиям.
+    """
+    from .ocr_runner import control
+    return control(action, conversation, commands, effort, model)
+
+
 @app.tool(annotations=READ)
 async def inventory_recognition_status(inventory_id: Annotated[int, Field(strict=True, gt=0)],
                                  offset: Annotated[int, Field(ge=0)] = 0,

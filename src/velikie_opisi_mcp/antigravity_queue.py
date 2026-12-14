@@ -335,7 +335,7 @@ def hook(payload: dict) -> dict:
         if inserted:
             message = (f"В очередь OCR этой беседы добавлено {inserted}. UUID беседы: {conversation}. "
                        "Используй раздел «Очередь Antigravity App» скилла recognize-inventory. "
-                       "Не запускай отдельную очередь и не дублируй уже работающего подагента.")
+                       "Вызови inventory_recognition_queue с action=start и этим UUID. Не запускай подагентов вручную.")
             return {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}
     elif event == "Stop":
         reason, error = payload.get("terminationReason"), str(payload.get("error") or "")
