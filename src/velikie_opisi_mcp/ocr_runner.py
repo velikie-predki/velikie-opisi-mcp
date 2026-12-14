@@ -14,12 +14,117 @@ import time
 import uuid
 
 from . import antigravity_queue as queue, ocr_agent as ocr
-from .ocr_events import record, reason, quota_levels
+from .ocr_events import record, reason, quota_levels, run_for_batch
 
 DEFAULT_MODEL = "gemini-4-carbon"
 
 
-def control(action, conversation=None, commands=None, effort=None, model=None):
+def command_for(target):
+    command = f"/recognize-inventory {target['inventory_id']}"
+    for key in ("dtype", "jid", "recognition_id"):
+        if target.get(key):
+            command += f" {key}={target[key]}"
+    if target.get("sheet_ids"):
+        command += " sheets=" + ",".join(map(str, target["sheet_ids"]))
+    return command
+
+
+def run_request(client, target, action):
+    request = dict(target, did=target["inventory_id"], jid=target.get("jid") or -1, action=action)
+    if action == "status":
+        request.update(include_results=False, limit=1)
+    data = client.inventory_recognition(request)
+    expected = target.get("recognition_id")
+    actual = data.get("recognition_id")
+    if type(actual) is not int or actual < 1 or (expected and (
+            (action == "restart" and (data.get("source_recognition_id") != expected or actual == expected))
+            or (action != "restart" and actual != expected))):
+        raise ValueError("Сайт не подтвердил номер запуска")
+    return data
+
+
+def prepare_runs(client, tasks, commands, choice, owner):
+    """Resolve legacy commands exactly once, before anything enters the runnable queue."""
+    choices = []
+    restart = []
+    for task, command in zip(tasks, commands):
+        explicit = task.get("recognition_id")
+        if choice and not explicit:
+            raise ValueError("Для выбора укажите recognition_id из ответа choice_required")
+        status = run_request(client, task, "status")
+        task["recognition_id"] = status["recognition_id"]
+        if not (status.get("recognized") or status.get("started") or status.get("requires_restart")
+                or status.get("complete") or (choice == "new" and len(tasks) == 1)):
+            continue
+        if status.get("tree_review_pending") and status.get("complete") and choice != "new":
+            continue
+        if choice == "new":
+            restart.append(task)
+        elif choice == "continue" or (explicit and command.strip().endswith(" resume=1")):
+            if status.get("requires_restart") or status.get("complete") or status.get("cancelled"):
+                raise ValueError("Продолжить этот запуск нельзя. Начните новый.")
+        else:
+            choices.append({k: status.get(k) for k in ("recognition_id", "recognized", "total", "effort",
+                                                        "complete", "cancelled", "requires_restart")})
+    if choices:
+        return dict(conversation=owner, started=False, choice_required=True, runs=choices,
+                    commands=[command_for(t) for t in tasks],
+                    question="Продолжить прежний запуск или начать новый с первого листа? Результаты сохранятся раздельно.")
+    for task in restart:
+        data = run_request(client, task, "restart")
+        task["recognition_id"] = data["recognition_id"]
+
+
+def bind_saved_run(owner, item, required=True):
+    target = item["target"]
+    ids = {target.get("recognition_id"), (item.get("receipt") or {}).get("recognition_id"), item.get("review_id")}
+    if not target.get("recognition_id"):
+        ids.add(run_for_batch(owner, target, item.get("batch_id")))
+    ids.discard(None)
+    if len(ids) > 1 or any(type(i) is not int or i < 1 for i in ids):
+        raise ValueError("Номера запуска в очереди, квитанции или журнале не совпадают")
+    if ids:
+        target["recognition_id"] = ids.pop()
+    elif required:
+        raise ValueError("В старой очереди нет номера запуска. Используйте команду из истории на сайте.")
+    return target
+
+
+def cancel_current(owner, client, recognition_id):
+    if not recognition_id:
+        raise ValueError("Для отмены укажите recognition_id из status")
+    with queue.session(owner) as state:
+        if state.get("site") != client.site:
+            raise ValueError("Очередь другого сайта")
+        for item in state["jobs"]:
+            if item.get("cancelled") and item["target"].get("recognition_id") == recognition_id:
+                return item["receipt"]
+        item = queue.job(state)
+        if not item or bind_saved_run(owner, item)["recognition_id"] != recognition_id:
+            raise ValueError("Указанный запуск не является текущим в этой очереди")
+        target = item["target"].copy()
+        state["hold"] = "cancel_pending"
+        state["cancelling"] = recognition_id
+    record(owner, "cancel_pending", target)
+    receipt = run_request(client, target, "cancel")
+    cancelled = receipt.get("cancelled") is True
+    if not cancelled and receipt.get("complete") is not True:
+        raise ValueError("Сайт не подтвердил отмену. Повторите cancel.")
+    with queue.session(owner) as state:
+        if state.get("cancelling") != recognition_id:
+            return receipt
+        item = queue.job(state)
+        item.update(done=True, cancelled=cancelled, receipt=receipt)
+        hold = "paused_by_user" if queue.job(state) else ("cancelled" if cancelled else None)
+        state.update(active=None, last_receipt=receipt, hold=hold)
+        state.pop("cancelling")
+        state.pop("next_check_at", None)
+    record(owner, "cancel" if cancelled else "complete", target,
+           recognized=receipt.get("recognized"), total=receipt.get("total"))
+    return receipt
+
+
+def control(action, conversation=None, commands=None, effort=None, model=None, run_choice=None, recognition_id=None):
     if not conversation:
         if action not in ("start", "one") or not commands:
             raise ValueError("Укажите ID очереди")
@@ -32,6 +137,10 @@ def control(action, conversation=None, commands=None, effort=None, model=None):
         tasks.extend(items)
     if tasks and action not in ("start", "one"):
         raise ValueError("Команды допустимы только при запуске")
+    if action in ("start", "one") and not tasks:
+        raise ValueError("Передайте commands из команды сайта. Для продолжения используйте resume.")
+    if (run_choice and not tasks) or (recognition_id and action != "cancel"):
+        raise ValueError("Проверьте параметры действия очереди")
     from .client import Client
     from .antigravity_usage import model_fields
     if model and model_fields(model).get("model") != model:
@@ -39,17 +148,52 @@ def control(action, conversation=None, commands=None, effort=None, model=None):
     client = Client()
     try:
         site = client.site
+        if action == "cancel":
+            return cancel_current(conversation, client, recognition_id)
+        if tasks:
+            with queue.session(conversation) as state:
+                if state.get("site", site) != site:
+                    raise ValueError("Очередь создана для другого сайта")
+                if state.get("cancelling"):
+                    raise ValueError("Сначала повторите cancel до подтверждения отмены сайтом")
+            response = prepare_runs(client, tasks, commands, run_choice, conversation)
+            if response:
+                return response
+            with queue.session(conversation) as state:
+                current = queue.job(state)
+                if current:
+                    bind_saved_run(conversation, current, required=False)
+                if current and (state["hold"] or run_choice == "new" or not current["target"].get("recognition_id")
+                                or (effort and state.get("effort") != effort)):
+                    if current["target"] != tasks[0]:
+                        # Keep the old paused queue, including any local checkpoint.
+                        conversation = str(uuid.uuid4())
+                    elif state["active"]:
+                        raise ValueError("Дождитесь остановки текущей пачки")
     finally:
         client.close()
     launch = False
     with queue.session(conversation) as state:
         if state.setdefault("site", site) != site:
             raise ValueError("Очередь создана для другого сайта")
+        if state.get("cancelling") and action != "status":
+            raise ValueError("Повторите cancel до подтверждения отмены сайтом")
         if tasks:
             queue.enqueue(state, tasks)
+            if queue.job(state) and queue.job(state)["target"] == tasks[0]:
+                state["hold"] = None
         if action == "pause":
             state["hold"] = "paused_by_user"
         if action == "resume":
+            if not queue.job(state):
+                raise ValueError("В очереди нет незавершённых запусков")
+            for item in state["jobs"]:
+                if not item["done"]:
+                    bind_saved_run(conversation, item)
+            if effort and state.get("effort") and effort != state["effort"]:
+                return dict(conversation=conversation, started=False, choice_required=True,
+                            commands=[command_for(j["target"]) for j in state["jobs"] if not j["done"]],
+                            question="Вы изменили effort. Продолжить этот запуск или начать новый?")
             state["hold"] = None
         if action in ("start", "one", "resume") and queue.job(state) and not state["hold"]:
             ocr.cli()
@@ -60,9 +204,13 @@ def control(action, conversation=None, commands=None, effort=None, model=None):
                     state["effort"] = effort
             launch = True
         pending = [j for j in state["jobs"] if not j["done"]]
+        current = queue.job(state)
+        if current and action == "status":
+            current = dict(current, target=current["target"].copy())
+            bind_saved_run(conversation, current, required=False)
         result = dict(conversation=conversation, pending=len(pending), completed=len(state["jobs"]) - len(pending),
                       hold=state["hold"], active=state["active"], retry_at=state.get("next_check_at"),
-                      current=queue.job(state), last_receipt=state.get("last_receipt"))
+                      current=current, last_receipt=state.get("last_receipt"))
         if state.get("last_receipt") and not pending:
             result["receipts"] = [j["receipt"] for j in state["jobs"] if "receipt" in j]
     if action != "status":
@@ -88,6 +236,8 @@ def checkpoint(owner, ticket, batch_id, results, usage):
     if not queue.BATCH.fullmatch(batch_id):
         raise ValueError("Invalid batch ID")
     with queue.session(owner) as state:
+        if state.get("cancelling"):
+            raise RuntimeError("Отмена запрошена")
         current = queue.active_job(state, ticket)
         current.update(batch_id=batch_id, usage_snapshot=usage)
         path = queue.results_path(current)
@@ -138,6 +288,11 @@ def review(task, model, effort):
 
 def batch(owner, task, quota, model, effort):
     target = task["target"]
+    def cancelled():
+        with queue.session(owner) as state:
+            return bool(state.get("cancelling")) or (state["active"] or {}).get("ticket") != task["ticket"]
+    if cancelled():
+        raise RuntimeError("Отмена запрошена")
     if task.get("review_id"):
         record(owner, "review", target, recognition_id=task["review_id"])
         return review(task, model, effort)
@@ -146,6 +301,7 @@ def batch(owner, task, quota, model, effort):
         return submit(target, Path(task["results_file"]), task.get("usage_snapshot"))
     record(owner, "agent", target, **quota_levels(quota))
     with ocr.isolated(model, effort) as agent:
+        agent.check_cancelled = cancelled
         record(owner, "exchange", target)
         page = call(target, "exchange", usage_snapshot=agent.snapshot(quota), max_targets=50, output_token_budget=32768)
         if page["complete"]:
@@ -156,8 +312,10 @@ def batch(owner, task, quota, model, effort):
         with queue.session(owner) as state:
             current = queue.active_job(state, task["ticket"])
             current["batch_id"] = batch_id
-            if state["hold"]:
-                raise RuntimeError(state["hold"])
+            if page.get("recognition_id"):
+                current["target"]["recognition_id"] = target["recognition_id"] = page["recognition_id"]
+            if state.get("cancelling"):
+                raise RuntimeError("Отмена запрошена")
         def report(stage, **values):
             record(owner, stage, target, batch_id, recognition_id=page.get("recognition_id"), **values)
 
@@ -187,6 +345,8 @@ def batch(owner, task, quota, model, effort):
 
 def accept(owner, ticket, receipt):
     with queue.session(owner) as state:
+        if state.get("cancelling"):
+            return
         current = queue.active_job(state, ticket)
         path = queue.results_path(current)
         current.pop("usage_snapshot", None)
@@ -246,6 +406,8 @@ def drive(owner, once=False):
             detail = str(exc)[:500] or type(exc).__name__
             exhausted = queue.QUOTA_ERROR.search(detail)
             with queue.session(owner) as state:
+                if state.get("cancelling") or (state["active"] or {}).get("ticket") != task["ticket"]:
+                    return
                 batch_id = queue.active_job(state, task["ticket"]).get("batch_id")
                 queue.finish(state, task["ticket"], "quota" if exhausted else "error", time.time(), detail)
             record(owner, "quota_exhausted" if exhausted else "error", task["target"], batch_id,

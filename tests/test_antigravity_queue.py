@@ -106,7 +106,7 @@ class AntigravityQueueTests(unittest.TestCase):
             self.assertEqual(restored["batch_id"], "a" * 32)
             self.assertEqual(restored["results_file"], str(result))
 
-    def test_hook_captures_new_lines_into_persistent_queue_and_records_worker_quota_stop(self):
+    def test_hook_defers_enqueue_until_run_choice_and_records_worker_quota_stop(self):
         worker = "cccccccc-abcd-ef01-2345-6789abcdef01"
         with tempfile.TemporaryDirectory() as work, patch.object(Path, "home", return_value=Path(work)):
             brain = Path(work) / ".gemini/antigravity/brain"
@@ -116,8 +116,10 @@ class AntigravityQueueTests(unittest.TestCase):
                 return {"conversationId": conversation, "transcriptPath": str(path), **fields}
             first = make_event(UUID, hookEventName="PreInvocation", lastUserInput="/recognize-inventory 50")
             self.assertIn("injectSteps", queue.hook(first))
-            self.assertEqual(queue.hook(first), {})
+            self.assertEqual(queue.hook(dict(first, invocationNum=1)), {})
             with queue.session(UUID) as state:
+                self.assertFalse(state["jobs"])
+                queue.enqueue(state, queue.targets(first["lastUserInput"]))
                 task = queue.claim(state, NOW, quotas())
             queue.hook(dict(first, lastUserInput="/recognize-inventory 51"))
             child = make_event(worker, hookEventName="PreInvocation", lastUserInput=first["lastUserInput"])
@@ -132,7 +134,7 @@ class AntigravityQueueTests(unittest.TestCase):
             with queue.session(UUID) as state:
                 self.assertIsNone(state["active"])
                 self.assertEqual(state["blocked_until"], NOW + 14299)
-                self.assertEqual([j["target"]["inventory_id"] for j in state["jobs"]], [50, 51])
+                self.assertEqual([j["target"]["inventory_id"] for j in state["jobs"]], [50])
 
     def test_finish_removes_acknowledged_files_and_stop_removes_worker_copies(self):
         worker = "cccccccc-abcd-ef01-2345-6789abcdef01"

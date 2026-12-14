@@ -154,6 +154,154 @@ class ControllerTests(unittest.TestCase):
         with queue.session(OWNER) as state:
             queue.enqueue(state, queue.targets(command))
 
+    def controls(self):
+        self.client.site = "test"
+        self.enterContext(patch("velikie_opisi_mcp.client.Client", return_value=self.client))
+        self.enterContext(patch.object(ocr, "cli"))
+        return self.enterContext(patch.object(runner.subprocess, "Popen"))
+
+    def test_new_effort_requires_explicit_choice_and_preserves_paused_queue(self):
+        spawn = self.controls()
+        old = dict(recognition_id=51, recognized=10, total=136, effort="low")
+        self.request.return_value = old
+        with queue.session(OWNER) as state:
+            state.update(site="test", hold="paused_by_user", effort="low")
+            queue.enqueue(state, queue.targets("/recognize-inventory 12 dtype=1 recognition_id=51"))
+            queue.job(state)["receipt"] = old
+        prompt = runner.control("start", OWNER, ["/recognize-inventory 12 dtype=1"], "medium")
+        self.assertTrue(prompt["choice_required"])
+        self.assertIn("recognition_id=51", prompt["commands"][0])
+        self.assertTrue(runner.control("resume", OWNER, effort="medium")["choice_required"])
+        spawn.assert_not_called()
+        self.request.side_effect = [old, dict(source_recognition_id=51, recognition_id=52)]
+        fresh = runner.control("start", OWNER, prompt["commands"], "medium", run_choice="new")
+        self.assertNotEqual(fresh["conversation"], OWNER)
+        self.assertEqual(fresh["current"]["target"]["recognition_id"], 52)
+        self.assertIsNone(fresh["last_receipt"])
+        self.assertEqual(self.request.call_args.args[0]["action"], "restart")
+        with queue.session(OWNER) as state:
+            self.assertEqual(queue.job(state)["receipt"], old)
+            self.assertEqual(state["hold"], "paused_by_user")
+        with queue.session(fresh["conversation"]) as state:
+            self.assertEqual(state["effort"], "medium")
+        spawn.assert_called_once()
+
+    def test_continue_from_site_and_cancel_are_bound_to_exact_id(self):
+        self.controls()
+        commands = ["/recognize-inventory 12 dtype=1 recognition_id=51 sheets=30,31 resume=1",
+                    "/recognize-inventory 13 recognition_id=53"]
+        self.request.side_effect = [dict(recognition_id=51, recognized=1), dict(recognition_id=53)]
+        started = runner.control("one", OWNER, commands)
+        self.assertEqual(started["pending"], 2)
+        with queue.session(OWNER) as state:
+            task = queue.claim(state, runner.time.time(), ocr.quotas())
+        with self.assertRaises(ValueError):
+            runner.control("cancel", OWNER, recognition_id=53)
+        self.request.side_effect = [RuntimeError("offline"), dict(recognition_id=51, cancelled=True, recognized=1)]
+        with self.assertRaises(RuntimeError):
+            runner.control("cancel", OWNER, recognition_id=51)
+        with self.assertRaises(ValueError):
+            runner.control("resume", OWNER)
+        with self.assertRaises(RuntimeError):
+            runner.checkpoint(OWNER, task["ticket"], "a"*32, [], {})
+        receipt = runner.control("cancel", OWNER, recognition_id=51)
+        self.assertTrue(receipt["cancelled"])
+        self.assertEqual(receipt, runner.control("cancel", OWNER, recognition_id=51))
+        self.assertEqual(self.request.call_args.args[0]["action"], "cancel")
+        self.assertEqual(self.request.call_args.args[0]["sheet_ids"], [30,31])
+        state = runner.control("status", OWNER)
+        self.assertEqual(state["hold"], "paused_by_user")
+        self.assertEqual(state["current"]["target"]["recognition_id"], 53)
+        self.assertEqual(state["pending"], 1)
+        with self.assertRaises(ValueError):
+            runner.accept(OWNER, task["ticket"], dict(complete=True))
+
+    def test_cancel_interrupts_model_wait(self):
+        worker = object.__new__(ocr.Agent)
+        worker.process = Mock()
+        worker.serial = 0
+        worker.check_cancelled = lambda: True
+        with self.assertRaises(RuntimeError):
+            worker.request("session/prompt", {})
+        worker.process.terminate.assert_called_once()
+        worker.process.stdin.write.assert_not_called()
+
+    def test_cancel_does_not_relabel_a_concurrently_finished_run(self):
+        self.controls()
+        self.enqueue("/recognize-inventory 12 dtype=1 recognition_id=51")
+        with queue.session(OWNER) as state:
+            state.update(site="test")
+        self.request.return_value = dict(recognition_id=51, cancelled=False, complete=True)
+        receipt = runner.control("cancel", OWNER, recognition_id=51)
+        self.assertTrue(receipt["complete"])
+        self.assertFalse(receipt["cancelled"])
+        self.assertIsNone(runner.control("status", OWNER)["hold"])
+
+    def test_legacy_command_gets_pinned_before_first_exchange(self):
+        self.controls()
+        self.request.return_value = dict(recognition_id=51, recognized=0)
+        result = runner.control("start", OWNER, ["/recognize-inventory 12 dtype=1"])
+        self.assertEqual(result["current"]["target"]["recognition_id"], 51)
+        self.request.side_effect = [dict(page(), recognition_id=51), dict(complete=True, recognition_id=51)]
+        runner.drive(OWNER)
+        for call in self.request.call_args_list[1:]:
+            self.assertEqual(call.args[0]["recognition_id"], 51)
+        with self.assertRaises(ValueError):
+            runner.control("resume", OWNER)
+
+    def test_legacy_resume_uses_receipt_never_latest(self):
+        self.controls()
+        self.enqueue("/recognize-inventory 12 dtype=1")
+        with queue.session(OWNER) as state:
+            state.update(site="test", hold="paused_by_user")
+            queue.job(state)["receipt"] = dict(recognition_id=61, recognized=10)
+        self.assertEqual(runner.control("status", OWNER)["current"]["target"]["recognition_id"], 61)
+        runner.control("resume", OWNER)
+        self.request.side_effect = [dict(page(), recognition_id=61), dict(complete=True, recognition_id=61)]
+        runner.drive(OWNER)
+        self.assertEqual([call.args[0]["recognition_id"] for call in self.request.call_args_list], [61, 61])
+
+    def test_legacy_cancel_recovers_only_matching_log_batch(self):
+        spawn = self.controls()
+        self.enqueue("/recognize-inventory 12 dtype=1")
+        batch = "f" * 32
+        with queue.session(OWNER) as state:
+            state.update(site="test", hold="paused_by_user")
+            item = queue.job(state)
+            item["batch_id"] = batch
+            target = item["target"]
+        runner.record(OWNER, "read", target, "a"*32, recognition_id=21)
+        runner.record(OWNER, "read", dict(target, dtype=0), batch, recognition_id=22)
+        runner.record("22345678-1234-1234-1234-123456789000", "read", target, batch, recognition_id=23)
+        with self.assertRaises(ValueError):
+            runner.control("cancel", OWNER, recognition_id=22)
+        with self.assertRaises(ValueError):
+            runner.control("resume", OWNER)
+        spawn.assert_not_called()
+        self.request.assert_not_called()
+        runner.record(OWNER, "read", target, batch, recognition_id=24)
+        self.assertEqual(runner.control("status", OWNER)["current"]["target"]["recognition_id"], 24)
+        with queue.session(OWNER) as state:
+            self.assertNotIn("recognition_id", queue.job(state)["target"])
+        self.request.return_value = dict(recognition_id=24, cancelled=True)
+        runner.control("cancel", OWNER, recognition_id=24)
+        self.assertEqual(self.request.call_args.args[0]["recognition_id"], 24)
+        self.assertEqual(runner.control("status", OWNER)["hold"], "cancelled")
+        with self.assertRaises(ValueError):
+            runner.control("resume", OWNER)
+
+    def test_legacy_conflict_does_not_guess_run(self):
+        self.controls()
+        self.enqueue("/recognize-inventory 12 dtype=1")
+        with queue.session(OWNER) as state:
+            state.update(site="test", hold="paused_by_user")
+            item = queue.job(state)
+            item.update(receipt=dict(recognition_id=12), batch_id="b"*32)
+            runner.record(OWNER, "read", item["target"], item["batch_id"], recognition_id=13)
+        with self.assertRaises(ValueError):
+            runner.control("cancel", OWNER, recognition_id=12)
+        self.request.assert_not_called()
+
     def test_queue_isolates_batches_and_keeps_selection(self):
         self.enqueue("/recognize-inventory 11\n/recognize-inventory 12 dtype=1 jid=13 recognition_id=5 sheets=30,31")
         def response(body):

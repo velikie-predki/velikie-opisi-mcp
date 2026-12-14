@@ -78,7 +78,9 @@ def describe_queue(owner, state, last):
     progress = data if stage == "read" else receipt
     hold = state.get("hold")
     retry = state.get("next_check_at")
-    if hold:
+    if hold == "cancelled":
+        status = "Отменено на сайте"
+    elif hold:
         status = "Пауза · " + REASONS[reason(hold)]
     elif not current:
         status = "Завершено"

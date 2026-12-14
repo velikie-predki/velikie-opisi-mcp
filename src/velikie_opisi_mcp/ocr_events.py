@@ -7,6 +7,7 @@ import time
 from . import antigravity_queue as queue
 
 STAGES = {
+    "cancel": "Запуск отменён на сайте", "cancel_pending": "Ожидание подтверждения отмены",
     "start": "Запуск очереди", "one": "Одна пачка", "pause": "Запрошена пауза", "resume": "Продолжение",
     "worker": "Процесс запущен", "recover": "Восстановление после остановки", "quota": "Проверка квоты",
     "quota_unavailable": "Нет данных о квоте", "quota_exhausted": "Квота исчерпана",
@@ -19,6 +20,7 @@ STAGES = {
     "complete": "Объект завершён", "error": "Ошибка", "stop": "Процесс завершён",
 }
 REASONS = {
+    "cancel_pending": "Отмена пока не подтверждена сайтом", "cancelled": "Запуск отменён на сайте",
     "paused_by_user": "Пауза по команде пользователя", "cancelled_by_user": "Остановлено пользователем",
     "timeout": "Истекло время ожидания", "response": "Не удалось разобрать ответ",
     "connection": "Нет связи с сайтом", "rejected": "Повторный отказ приёмки",
@@ -73,6 +75,26 @@ def target_name(target):
     if type(target.get("jid")) is int:
         title += f" · задание №{target['jid']}"
     return title
+
+
+def run_for_batch(owner, target, batch_id):
+    """Recover a legacy run only from this queue's exact outstanding batch."""
+    if not isinstance(batch_id, str) or not queue.BATCH.fullmatch(batch_id) or not log_file().is_file():
+        return None
+    ids = set()
+    try:
+        with closing(sqlite3.connect(log_file().resolve().as_uri() + "?mode=ro", uri=True, timeout=.3)) as db:
+            rows = db.execute("SELECT data FROM events WHERE owner=? AND stage='read' AND data LIKE ?",
+                              (owner, "%" + batch_id + "%"))
+            for (raw,) in rows:
+                data = json.loads(raw)
+                if data.get("batch") == batch_id and data.get("object") == target_name(target):
+                    ids.add(data.get("recognition_id"))
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+    if len(ids) > 1:
+        raise ValueError("В журнале несколько номеров запуска для одной пачки")
+    return next(iter(ids), None)
 
 
 def record(owner, stage, target=None, batch_id=None, issue=None, **values):

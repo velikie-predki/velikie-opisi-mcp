@@ -84,13 +84,26 @@ class Agent:
         self.process.stdin.flush()
 
     def request(self, method, params, timeout=60):
+        check = getattr(self, "check_cancelled", None)
+        if check and check():
+            self.process.terminate()
+            raise RuntimeError("Распознавание отменяется")
         self.serial += 1
         self._send(id=self.serial, method=method, params=params)
         deadline = time.monotonic() + timeout
+        next_check = time.monotonic() + 1
         while True:
+            if check and time.monotonic() >= next_check:
+                if check():
+                    self.process.terminate()
+                    raise RuntimeError("Распознавание отменяется")
+                next_check = time.monotonic() + 1
             try:
-                msg = self.messages.get(timeout=max(0, deadline - time.monotonic()))
+                remaining = max(0, deadline - time.monotonic())
+                msg = self.messages.get(timeout=min(1, remaining) if check else remaining)
             except queue.Empty:
+                if check and time.monotonic() < deadline:
+                    continue
                 raise TimeoutError(f"Antigravity CLI: {method} timeout") from None
             if msg is None:
                 raise RuntimeError("Antigravity CLI closed ACP during " + method)

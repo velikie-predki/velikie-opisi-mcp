@@ -472,19 +472,24 @@ async def _inventory_recognition(inventory_id: int, action: str, *, dtype: int =
 
 @app.tool(annotations=WRITE)
 def inventory_recognition_queue(
-    action: Literal["start", "one", "status", "pause", "resume"],
+    action: Literal["start", "one", "status", "pause", "resume", "cancel"],
     conversation: Annotated[str, Field(pattern=r"^[a-fA-F0-9-]{36}$")] | None = None,
     commands: list[str] | None = None,
     effort: Literal["minimal", "low", "medium", "high", "xhigh", "max"] | None = None,
     model: str | None = None,
+    run_choice: Literal["continue", "new"] | None = None,
+    recognition_id: RecognitionId | None = None,
 ) -> dict:
     """Личная очередь OCR через установленный Antigravity CLI. Только по команде владельца подписки.
-    start — запустить или дополнить очередь строками /recognize-inventory из команды сайта.
+    start — передать команды /recognize-inventory. При choice_required спросите пользователя,
+    затем повторите с возвращёнными commands и run_choice=continue или new. Смена effort не означает согласия.
+    cancel — окончательно отменить текущий запуск по conversation и recognition_id с отметкой на сайте.
+    Только по прямому указанию владельца. Принятые листы сохраняются. pause допускает resume.
     one — одна пачка. В App укажите UUID управляющей беседы. Вне App сохраните возвращённый
     conversation для status, pause и resume. model применяется только к отдельным заданиям.
     """
     from .ocr_runner import control
-    return control(action, conversation, commands, effort, model)
+    return control(action, conversation, commands, effort, model, run_choice, recognition_id)
 
 
 @app.tool(annotations=READ)

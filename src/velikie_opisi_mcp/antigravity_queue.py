@@ -73,6 +73,8 @@ def targets(message: object) -> list[dict]:
         tail = match[2].strip()
         if tail.endswith("чистый контекст"):
             tail = tail.removesuffix("чистый контекст").strip()
+        if tail.endswith(" resume=1") and "recognition_id=" in tail:
+            tail = tail.removesuffix(" resume=1")
         fields = {}
         for term in tail.split():
             key, sep, value = term.partition("=")
@@ -327,15 +329,15 @@ def hook(payload: dict) -> dict:
         if not pending and not scheduled:
             return {}
         with session(conversation) as state:
-            inserted = enqueue(state, pending)
-            checked_early = (payload.get("invocationNum") == 0 and not inserted and not state["active"]
+            checked_early = (payload.get("invocationNum") == 0 and scheduled and not state["active"]
                              and not state["hold"] and job(state) and time.time() < state.get("next_check_at", 0))
         if checked_early:
             return {"terminationBehavior": "terminate"}
-        if inserted:
-            message = (f"В очередь OCR этой беседы добавлено {inserted}. UUID беседы: {conversation}. "
+        if pending and not payload.get("invocationNum"):
+            message = (f"UUID беседы OCR: {conversation}. "
                        "Используй раздел «Очередь Antigravity App» скилла recognize-inventory. "
-                       "Вызови inventory_recognition_queue с action=start и этим UUID. Не запускай подагентов вручную.")
+                       "Передай исходные команды в inventory_recognition_queue с action=start и этим UUID. "
+                       "При choice_required спроси пользователя, продолжить или начать заново. Не запускай подагентов вручную.")
             return {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}
     elif event == "Stop":
         reason, error = payload.get("terminationReason"), str(payload.get("error") or "")
