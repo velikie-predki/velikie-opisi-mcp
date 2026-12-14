@@ -21,6 +21,9 @@ from . import antigravity_queue as queue
 from .ocr_events import log_file, target_name, reason, REASONS, STAGES
 
 
+MONITOR_ADDRESS = re.compile(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/[A-Za-z0-9_-]{32}/")
+
+
 def read(path, sql, params=()):
     if not path.is_file():
         return []
@@ -205,7 +208,7 @@ def launch(conversation):
     Thread(target=read_address, daemon=True).start()
     try:
         address = ready.result(timeout=5)
-        if re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/[A-Za-z0-9_-]{32}/", address) and proc.poll() is None:
+        if MONITOR_ADDRESS.fullmatch(address) and proc.poll() is None:
             return address
     except TimeoutError:
         pass
@@ -241,10 +244,53 @@ class ManualMonitor:
             self.http = self.worker = None
 
 
-def app():
+class UserServiceMonitor:
+    """Controls the same Linux user service as the terminal commands."""
+
+    name = "velikie-opisi-ocr-monitor"
+
+    def __init__(self):
+        self.runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+        self.url_file = self.runtime / self.name / "url"
+
+    @property
+    def url(self):
+        try:
+            url = self.url_file.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            return None
+        return url if MONITOR_ADDRESS.fullmatch(url) else None
+
+    def start(self):
+        self._command("start")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if url := self.url:
+                return url
+            time.sleep(.05)
+        raise TimeoutError("Служба не вернула адрес монитора.")
+
+    def stop(self):
+        self._command("stop")
+
+    def _command(self, action):
+        env = {**os.environ, "XDG_RUNTIME_DIR": str(self.runtime)}
+        # A remote desktop can have its own D-Bus session. Use the systemd user manager's bus.
+        env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        try:
+            subprocess.run(["systemctl", "--user", action, self.name + ".service"], check=True,
+                           capture_output=True, timeout=8, env=env)
+        except (OSError, subprocess.SubprocessError) as error:
+            verb = "включить" if action == "start" else "выключить"
+            raise OSError(f"Не удалось {verb} пользовательскую службу монитора.") from error
+
+
+def app(user_service=False):
+    if user_service and not sys.platform.startswith("linux"):
+        raise SystemExit("Режим пользовательской службы доступен на Linux с systemd.")
     try:
         import tkinter as tk
-        from tkinter import ttk
+        from tkinter import messagebox, ttk
     except ImportError:
         raise SystemExit("Для окна управления установите Tkinter. Из терминала доступен --no-browser.") from None
     try:
@@ -252,7 +298,7 @@ def app():
     except tk.TclError:
         raise SystemExit("Для окна управления нужен графический сеанс. Из терминала доступен --no-browser.") from None
 
-    monitor = ManualMonitor()
+    monitor = UserServiceMonitor() if user_service else ManualMonitor()
     window.title("Монитор распознавания ВО")
     window.resizable(False, False)
     panel = ttk.Frame(window, padding=16)
@@ -263,9 +309,11 @@ def app():
     ttk.Entry(panel, textvariable=address, state="readonly", width=60).grid(row=1, columnspan=3, sticky="ew", pady=(6, 10))
 
     def refresh():
-        running = bool(monitor.url)
+        url = monitor.url
+        running = bool(url)
         state.set("Монитор включён" if running else "Монитор выключен")
-        address.set(monitor.url or "")
+        if address.get() != (url or ""):
+            address.set(url or "")
         start.configure(state="disabled" if running else "normal")
         for button in (open_log, stop):
             button.configure(state="normal" if running else "disabled")
@@ -273,25 +321,40 @@ def app():
     def enable():
         try:
             monitor.start()
-        except OSError:
-            state.set("Не удалось включить монитор")
-            return
+        except OSError as error:
+            messagebox.showerror(window.title(), str(error), parent=window)
         refresh()
 
     def disable():
-        monitor.stop()
+        try:
+            monitor.stop()
+        except OSError as error:
+            messagebox.showerror(window.title(), str(error), parent=window)
+        refresh()
+
+    def browse():
+        if url := monitor.url:
+            webbrowser.open(url)
         refresh()
 
     start = ttk.Button(panel, text="Включить", command=enable)
-    open_log = ttk.Button(panel, text="Открыть журнал", command=lambda: webbrowser.open(monitor.url))
+    open_log = ttk.Button(panel, text="Открыть журнал", command=browse)
     stop = ttk.Button(panel, text="Выключить", command=disable)
     for column, button in enumerate((start, open_log, stop)):
         button.grid(row=2, column=column, padx=3)
     refresh()
+
+    def watch_service():
+        refresh()
+        window.after(1000, watch_service)
+
+    if user_service:
+        window.after(1000, watch_service)
     try:
         window.mainloop()
     finally:
-        monitor.stop()
+        if not user_service:
+            monitor.stop()
 
 
 def main():
@@ -301,12 +364,15 @@ def main():
     parser.add_argument("--no-browser", action="store_true", help="Показать локальный адрес без открытия вкладки")
     parser.add_argument("--conversation", help="Показать только очередь с указанным UUID")
     parser.add_argument("--app", action="store_true", help="Открыть окно управления монитором")
+    parser.add_argument("--service", action="store_true", help="Управлять установленной пользовательской службой из окна")
     parser.add_argument("--url-file", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.app:
         if args.tail or args.once or args.no_browser or args.conversation or args.url_file:
-            parser.error("Запускайте --app без других параметров")
-        return app()
+            parser.error("Для --app допустим только дополнительный параметр --service")
+        return app(user_service=args.service)
+    if args.service:
+        parser.error("Параметр --service требует --app")
     if args.conversation and (not queue.valid_conversation(args.conversation) or args.tail or args.once):
         parser.error("Укажите UUID очереди для веб-монитора")
     try:

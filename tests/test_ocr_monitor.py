@@ -77,6 +77,31 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(queue.queue_file().read_bytes(), before)
             self.assertNotEqual(viewer.start(), url)
 
+    def test_desktop_controls_the_installed_user_service(self):
+        runtime = queue.queue_file().parent
+        with patch.dict("os.environ", {"XDG_RUNTIME_DIR": str(runtime), "DBUS_SESSION_BUS_ADDRESS": "desktop-bus"}):
+            viewer = monitor.UserServiceMonitor()
+            viewer.url_file.parent.mkdir()
+            address = "http://127.0.0.1:1234/" + "a" * 32 + "/"
+            calls = []
+
+            def systemctl(command, **kwargs):
+                calls.append(command)
+                self.assertEqual(kwargs["env"]["XDG_RUNTIME_DIR"], str(runtime))
+                self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", kwargs["env"])
+                if command[2] == "start":
+                    viewer.url_file.write_text(address + "\n", encoding="ascii")
+                else:
+                    viewer.url_file.unlink()
+
+            with patch.object(monitor.subprocess, "run", side_effect=systemctl):
+                self.assertIsNone(viewer.url)
+                self.assertEqual(viewer.start(), address)
+                viewer.stop()
+                self.assertIsNone(viewer.url)
+            self.assertEqual(calls, [["systemctl", "--user", verb, "velikie-opisi-ocr-monitor.service"]
+                                     for verb in ("start", "stop")])
+
     def test_only_loopback_monitor_url_exposes_data(self):
         with monitor.server() as http:
             worker = threading.Thread(target=http.serve_forever, daemon=True)
