@@ -24,7 +24,7 @@ def initialize(db):
 def enqueue(db, conversation, jobs):
     completed = [item["receipt"] for item in jobs if not item.get("cancelled")
                  and (item.get("receipt") or {}).get("complete") is True
-                 and not item["receipt"].get("tree_review_pending")]
+                 and not item["receipt"].get("tree_review_pending") and not item["receipt"].get("document_review_pending")]
     if not completed:
         return False
     summary = [f"Очередь распознавания завершена. Обработано объектов: {len(completed)}"]
@@ -32,6 +32,12 @@ def enqueue(db, conversation, jobs):
         counts = [receipt.get(key) for receipt in completed]
         if all(type(count) is int and count >= 0 for count in counts):
             summary.append(f"{label}: {sum(counts)}")
+    for receipt in completed:
+        review = receipt.get("document_review_summary")
+        if review:
+            summary.append(f"проверка №{receipt['recognition_id']} — заполнено {review['filled']}, замечаний {review['manual']}")
+            if review.get("copy_id"):
+                summary.append(f"новый неопубликованный вариант №{review['copy_id']}")
     cancelled = sum(bool(item.get("cancelled")) for item in jobs)
     if cancelled:
         summary.append(f"отменено: {cancelled}")

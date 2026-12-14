@@ -477,12 +477,14 @@ def inventory_recognition_queue(
     commands: list[str] | None = None,
     effort: Literal["minimal", "low", "medium", "high", "xhigh", "max"] | None = None,
     model: str | None = None,
-    run_choice: Literal["continue", "new"] | None = None,
+    run_choice: Literal["continue", "new", "review"] | None = None,
     recognition_id: RecognitionId | None = None,
 ) -> dict:
     """Личная очередь OCR через установленный Antigravity CLI. Только по команде владельца подписки.
     start — передать команды /recognize-inventory. При choice_required спросите пользователя,
     затем повторите с возвращёнными commands и run_choice=continue или new. Смена effort не означает согласия.
+    Для проверки завершённого документа без нового OCR используйте start, dtype=1 и recognition_id
+    в commands, run_choice=review или суффикс review=1. Исправления опубликованного слоя сохранятся отдельно.
     cancel — окончательно отменить текущий запуск по conversation и recognition_id с отметкой на сайте.
     Только по прямому указанию владельца. Принятые листы сохраняются. pause допускает resume.
     one — одна пачка. В App укажите UUID управляющей беседы. Вне App сохраните возвращённый

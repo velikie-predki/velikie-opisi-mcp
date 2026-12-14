@@ -385,6 +385,37 @@ class ControllerTests(unittest.TestCase):
             self.assertIn("bad", state["hold"])
         self.assertEqual(len(self.workers), 2)
 
+    def test_document_review_standalone_does_not_request_new_images(self):
+        self.controls()
+        window = dict(stage="preview", summary=dict(source_rows=2, filled=1, manual=0),
+                      reviewed=1, total=1, batch_id="a"*32, image_id=20)
+        status = dict(recognition_id=11, complete=True, document_review=window, result_rows=2)
+        self.request.return_value = status
+        cmd = "/recognize-inventory 3 dtype=1 recognition_id=11 review=1"
+        result = runner.control("start", OWNER, [cmd])
+        self.assertEqual(result["current"]["review_id"], 11)
+        runner.review(result["current"], runner.DEFAULT_MODEL, "low")
+        self.assertEqual([c.args[0]["action"] for c in self.request.call_args_list], ["status", "status", "submit"])
+        self.request.return_value = dict(recognition_id=11, complete=False)
+        with self.assertRaises(ValueError):
+            runner.control("start", OWNER, [cmd])
+        with self.assertRaises(ValueError):
+            runner.control("start", OWNER, [cmd], run_choice="new")
+
+    def test_document_review_boundary_and_receipt(self):
+        task = dict(review_id=11, target=dict(inventory_id=3, dtype=1))
+        window = dict(stage="review", prompt="Review", tasks=[dict(id="0")], batch_id="e"*32, image_id=2,
+                      scan_ids=[3], images=[dict(image_id=3, image_base64="test-image")])
+        self.request.side_effect = [dict(document_review=window, recognition_id=11), dict(recognition_id=11)]
+        worker = agent()
+        worker.ask.return_value = '[{"id":"0","action":"fill"}]'
+        with patch.object(ocr, "isolated", return_value=nullcontext(worker)):
+            runner.review(task, runner.DEFAULT_MODEL, "low")
+        parts = worker.ask.call_args.args[0]
+        self.assertNotIn("test-image", str(parts[0]))
+        self.assertEqual(parts[-1], ocr.image("test-image"))
+        self.assertTrue(runner.review_pending(dict(document_review_pending=True)))
+
     def test_tree_preview_checks_rows_before_apply(self):
         task = dict(review_id=11, target=dict(inventory_id=3, dtype=1))
         window = dict(stage="preview", summary=dict(source_rows=5, added=0, manual=0),
