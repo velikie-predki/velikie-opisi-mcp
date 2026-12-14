@@ -1,11 +1,9 @@
-"""One optional image pass in an offline, sandboxed Chromium worker."""
+"""One bounded detail pass. Each JPEG is a single rectangle from one source."""
 import base64
 import io
-import os
-import shutil
+import math
 
-from PIL import Image
-from playwright.sync_api import sync_playwright, Error
+from PIL import Image, ImageEnhance
 
 
 def instruction(scans, targets):
@@ -14,80 +12,62 @@ def instruction(scans, targets):
         with Image.open(io.BytesIO(base64.b64decode(scan["image_base64"], validate=True))) as page:
             sizes.append(f"{scan['image_id']} ({page.width}×{page.height})")
     return """
-Если всё видно, сразу верни JSON-массив. Для трудных мест можешь один раз вместо ответа
-вернуть один блок кода в тройных обратных кавычках с меткой javascript без пояснений.
-Это тело async-функции Web Worker. Исходники pages — массив ImageBitmap в порядке fdiid: """ + ", ".join(sizes) + """
-src = pages[0]. Сам выбери области, масштаб, поворот, фильтры и компоновку. Используй
-OffscreenCanvas и emit(canvas) до 8 раз за один приём, до 4096 px по стороне и 24 Мп суммарно.
-Детализируй только нужные участки. Никаких обращений к сети, файлам или другим инструментам.
-После обработки дай окончательный JSON по всем основным листам """ + str(targets) + "."
+Если всё видно, сразу верни JSON-массив. Иначе один раз запроси увеличения только трудных мест.
+Не собирай коллажи, не уменьшай листы. Один фрагмент — один прямоугольник одного листа.
+Вместо ответа верни только объект {"crops":[[fdiid,x,y,ширина,высота,масштаб,поворот,контраст],...]}.
+Координаты в пикселях от левого верхнего угла оригинала. Последние три числа необязательны:
+масштаб 1–4 (по умолчанию 2), поворот по часовой стрелке 0/90/180/270 (0), контраст 0.5–3 (1).
+До 8 фрагментов за один приём, до 4096 px по стороне и 24 Мп суммарно после увеличения.
+Размеры по fdiid: """ + ", ".join(sizes) + ". Затем дай итоговый JSON-массив по основным листам " + str(targets) + "."
 
 
-# Model code never runs in Python, in the page, or in a context with Playwright bindings.
-PAGE = r"""async ([sources, code]) => {
-  const workerSource = 'self.onmessage = async ({data: pages}) => {\n' +
-    'const src = pages[0], outputs = []; let pixels = 0;\n' +
-    'function emit(c) { if (!(c instanceof OffscreenCanvas) || c.width > 4096 || c.height > 4096 || ' +
-    'outputs.length >= 8 || (pixels += c.width*c.height) > 24000000) throw Error(); outputs.push(c); }\n' +
-    'await (async () => {\n' + code + '\n})();\n' +
-    'const images = []; for (const c of outputs) images.push(await c.convertToBlob({type:"image/jpeg",quality:0.95}));' +
-    'postMessage(images); }; self.onunhandledrejection = () => postMessage([]);';
-  const images = await Promise.all(sources.map(s =>
-    createImageBitmap(new Blob([Uint8Array.from(atob(s), c => c.charCodeAt(0))], {type:'image/jpeg'}))));
-  const url = URL.createObjectURL(new Blob([workerSource], {type:'application/javascript'}));
-  const worker = new Worker(url);
-  let timer;
-  try {
-    const blobs = await new Promise(resolve => {
-      timer = setTimeout(() => resolve([]), 15000);
-      worker.onerror = () => resolve([]);
-      worker.onmessage = e => resolve(e.data);
-      worker.postMessage(images, images);
-    });
-    if (!Array.isArray(blobs) || blobs.length > 8 ||
-        blobs.some(b => !(b instanceof Blob) || b.type !== 'image/jpeg') ||
-        blobs.reduce((n,b) => n+b.size,0) > 16000000) return [];
-    return Promise.all(blobs.map(async b => {
-      const bytes = new Uint8Array(await b.arrayBuffer());
-      let s = '';
-      for (let i=0; i<bytes.length; i+=16384) s += String.fromCharCode(...bytes.subarray(i,i+16384));
-      return btoa(s);
-    }));
-  } finally {
-    clearTimeout(timer);
-    worker.terminate();
-    URL.revokeObjectURL(url);
-  }
-}"""
+def plan(sources, crops):
+    """Share the pixel budget between requested regions without downsampling."""
+    if not isinstance(crops, list) or len(crops) > 8:
+        return []
+    regions = []
+    pixels = extra = 0
+    for spec in crops:
+        if not isinstance(spec, list) or not 5 <= len(spec) <= 8:
+            continue
+        if not all(type(v) is int for v in spec[:5]) or not all(type(v) in (int, float) for v in spec[5:]):
+            continue
+        sheet, x, y, w, h, zoom, rotation, contrast = spec + [2, 0, 1][len(spec) - 5:]
+        if (sheet not in sources or x < 0 or y < 0 or not 0 < w <= 4096 or not 0 < h <= 4096
+                or not 1 <= zoom <= 4 or rotation not in (0, 90, 180, 270) or not 0.5 <= contrast <= 3):
+            continue
+        if pixels + w * h > 24_000_000:
+            continue
+        with Image.open(io.BytesIO(base64.b64decode(sources[sheet], validate=True))) as page:
+            if x + w > page.width or y + h > page.height:
+                continue
+        zoom = min(zoom, 4096 / max(w, h))
+        pixels += w * h
+        extra += w * h * (zoom ** 2 - 1)
+        regions.append((sheet, (x, y, w, h), zoom, rotation, contrast))
+    fraction = min(1, (24_000_000 - pixels) / extra) if extra else 1
+    for sheet, rect, zoom, rotation, contrast in regions:
+        yield sheet, rect, math.sqrt(1 + fraction * (zoom ** 2 - 1)), rotation, contrast
 
 
-def render(scans, code):
-    if len(code) > 32000:
-        raise ValueError("Слишком длинная программа обработки")
-    with sync_playwright() as pw:
-        options = {}
-        if not os.path.isfile(pw.chromium.executable_path):
-            if os.name == "nt":
-                options["channel"] = "msedge"
-            else:
-                options["executable_path"] = shutil.which("google-chrome") or shutil.which("chromium")
-        browser = pw.chromium.launch(headless=True, chromium_sandbox=True, **options)
-        try:
-            context = browser.new_context(offline=True, service_workers="block", accept_downloads=False)
-            context.route("**/*", lambda route: route.abort())
-            page = context.new_page()
-            page.set_content("""<meta http-equiv="Content-Security-Policy"
-                content="default-src 'none'; script-src 'none'; worker-src blob:; connect-src 'none'">""")
-            reply = page.evaluate(PAGE, [[s["image_base64"] for s in scans], code])
-        except Error:
-            return []
-        finally:
-            browser.close()
-    pixels = 0
-    for data in reply:
-        with Image.open(io.BytesIO(base64.b64decode(data, validate=True))) as part:
-            pixels += part.width * part.height
-            if part.format != "JPEG" or max(part.size) > 4096 or pixels > 24000000:
-                raise ValueError("Недопустимый результат обработки")
-            part.verify()
+def render(scans, crops):
+    sources = {s["image_id"]: s["image_base64"] for s in scans}
+    reply = []
+    size = 0
+    for sheet, rect, zoom, rotation, contrast in plan(sources, crops):
+        x, y, w, h = rect
+        with Image.open(io.BytesIO(base64.b64decode(sources[sheet], validate=True))) as page:
+            part = page.crop((x, y, x + w, y + h)).convert("RGB")
+        if zoom != 1:
+            part = part.resize((int(w * zoom), int(h * zoom)), Image.Resampling.LANCZOS)
+        if rotation:
+            part = part.rotate(-rotation, expand=True)
+        if contrast != 1:
+            part = ImageEnhance.Contrast(part).enhance(contrast)
+        with io.BytesIO() as output:
+            part.save(output, format="JPEG", quality=95)
+            if size + output.tell() > 16_000_000:
+                continue
+            size += output.tell()
+            reply.append((sheet, rect, base64.b64encode(output.getvalue()).decode("ascii")))
     return reply

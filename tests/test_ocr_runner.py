@@ -1,4 +1,5 @@
 import base64
+import io
 from contextlib import nullcontext
 from datetime import datetime, timezone, timedelta
 import json
@@ -6,6 +7,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch, Mock
+
+from PIL import Image
+from velikie_opisi_mcp import ocr_canvas
 
 from velikie_opisi_mcp import antigravity_queue as queue, ocr_agent as ocr, ocr_runner as runner, server
 
@@ -41,16 +45,61 @@ class AgentTests(unittest.TestCase):
 
     def test_one_pass_only(self):
         worker = agent()
-        program = "\x60\x60\x60javascript\nemit(canvas)\n\x60\x60\x60"
-        worker.ask.side_effect = [program, program]
+        request = '{"crops":[[30,0,0,10,10]]}'
+        worker.ask.side_effect = [request, request]
         with patch("velikie_opisi_mcp.ocr_canvas.instruction", return_value=""), \
-             patch("velikie_opisi_mcp.ocr_canvas.render", return_value=["AA=="]) as render:
+             patch("velikie_opisi_mcp.ocr_canvas.render", return_value=[]) as render:
             with self.assertRaises(ValueError):
                 ocr.recognize(worker, dict(page(), allow_image_processing=True))
             self.assertEqual(worker.ask.call_count, 2)
             render.assert_called_once()
             ocr.recognize(agent(), dict(page(), allow_image_processing=True))
             render.assert_called_once()
+
+    @staticmethod
+    def scans():
+        scans = []
+        for i, color in enumerate(("red", "blue", "green"), 30):
+            with io.BytesIO() as data:
+                Image.new("RGB", (100, 80), color).save(data, "JPEG")
+                scans.append(dict(image_id=i, image_base64=base64.b64encode(data.getvalue()).decode("ascii")))
+        return scans
+
+    def test_separate_details_keep_source_labels_and_order(self):
+        worker = agent()
+        worker.ask.side_effect = ['{"crops":[[31,10,10,40,20,2,90],[30,1,2,20,10]]}', worker.ask.return_value]
+        batch = dict(page(), images=self.scans(), allow_image_processing=True)
+        ocr.recognize(worker, batch)
+        first, second = [call.args[0] for call in worker.ask.call_args_list]
+        self.assertEqual([p["data"] for p in first if p["type"] == "image"],
+                         [s["image_base64"] for s in batch["images"]])
+        self.assertEqual(len(second), 5)
+        for pos, sheet, size, channel in [(1, 31, (40, 80), 2), (3, 30, (40, 20), 0)]:
+            self.assertIn(f"fdiid={sheet}", second[pos]["text"])
+            with Image.open(io.BytesIO(base64.b64decode(second[pos+1]["data"]))) as img:
+                self.assertEqual(img.size, size)
+                self.assertGreater(img.getextrema()[channel][0], 245)
+
+    def test_only_valid_rectangles_no_code_or_collages(self):
+        scans = self.scans()
+        bad = [[30, 31], [[30, 31], 0, 0, 5, 5], [30, 0, 0, 100, 81], [30, 0, 0, 1, 1, .5],
+               [30, -1, 0, 5, 5], [33, 0, 0, 10, 10], [30, 0, 0, 1, False], [31, 0, 0, 1, 1, 2, 45]]
+        self.assertEqual(ocr_canvas.render(scans, bad), [])
+        self.assertEqual(ocr_canvas.render(scans, [[30, 0, 0, 1, 1]] * 9), [])
+        worker = agent()
+        worker.ask.return_value = "\x60\x60\x60javascript\nemit(canvas)\n\x60\x60\x60"
+        with self.assertRaises(ValueError):
+            ocr.recognize(worker, dict(page(), images=scans, allow_image_processing=True))
+        worker.ask.assert_called_once()
+
+    def test_pixel_budget_shared_among_details(self):
+        with io.BytesIO() as data:
+            Image.new("L", (800, 2000)).save(data, "JPEG")
+            sources = {30: base64.b64encode(data.getvalue())}
+        specs = list(ocr_canvas.plan(sources, [[30, 40, 180, 680, 1780, 2]] * 8))
+        self.assertEqual(len(specs), 8)
+        self.assertTrue(all(1 <= scale < 2 for _, _, scale, _, _ in specs))
+        self.assertLessEqual(sum(int(680*s) * int(1780*s) for _, _, s, _, _ in specs), 24_000_000)
 
     def test_missing_or_unexpected_sheet_is_not_silently_accepted(self):
         worker = agent()

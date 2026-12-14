@@ -518,8 +518,8 @@ async def inventory_recognition_images(inventory_id: Annotated[int, Field(strict
                                  batch_size: RecognitionBatchSize | None = None,
                                  output_token_budget: RecognitionOutputTokenBudget | None = DEFAULT_RECOGNITION_OUTPUT_TOKEN_BUDGET,
                                  ) -> list[TextContent | ImageContent]:
-    """Получить текущую пачку нераспознанных листов с промптом и JPEG. Начальный авторазмер — до 25
-    целевых листов с поправкой на плотность. limit ограничивает авторазмер. batch_size отдельно
+    """Получить текущую пачку нераспознанных листов с промптом и JPEG. Старт — до 10 основных листов
+    документа или до 25 листов описи с учётом плотности. limit ограничивает авторазмер. batch_size отдельно
     от limit задаёт размер новой пачки до 50 по полю batch_size_limit, в том числе при плотном тексте.
     Режим одного листа и лимит повторов ограничивают размер.
     При автоматическом размере сервер использует выходные токены последней успешно принятой пачки.
@@ -558,8 +558,8 @@ async def inventory_recognition_exchange(
     output_token_budget: RecognitionOutputTokenBudget | None = DEFAULT_RECOGNITION_OUTPUT_TOKEN_BUDGET,
 ) -> list[TextContent | ImageContent]:
     """Без batch_id и результатов входит по ключу VO_API_KEY при необходимости и сразу выдаёт
-    текущую пачку, полный промпт, описание описи и JPEG. Начальный авторазмер — до 25 целевых листов
-    с поправкой на плотность. limit ограничивает авторазмер. batch_size отдельно от limit задаёт
+    текущую пачку, полный промпт, описание описи и JPEG. Старт — до 10 основных листов документа
+    или до 25 листов описи с учётом плотности. limit ограничивает авторазмер. batch_size отдельно от limit задаёт
     размер новой пачки до 50 по полю batch_size_limit, в том числе при плотном тексте.
     Режим одного листа и лимит повторов ограничивают размер.
     В автоматическом режиме сервер подбирает размер по выходным токенам последней успешной пачки.

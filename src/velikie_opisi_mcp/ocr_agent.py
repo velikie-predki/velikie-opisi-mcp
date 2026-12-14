@@ -199,9 +199,16 @@ def image(data):
     return {"type": "image", "mimeType": "image/jpeg", "data": data}
 
 
-def array(raw):
+def decode(raw):
     match = re.fullmatch(r"\x60{3}(?:json)?\s*(.*?)\s*\x60{3}", raw, re.S | re.I)
-    rows = json.loads(match[1] if match else raw)
+    return json.loads(match[1] if match else raw)
+
+
+def array(raw):
+    return validate_rows(decode(raw))
+
+
+def validate_rows(rows):
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
         raise ValueError("Ожидался массив записей")
     return rows
@@ -227,18 +234,20 @@ def recognize(agent, batch, report=None):
     parts = [text(prompt)]
     for scan in scans:
         parts.extend([text(f"fdiid={scan['image_id']}"), image(scan["image_base64"])])
-    raw = agent.ask(parts)
-    if enhanced and (code := re.fullmatch(r"\x60{3}(?:js|javascript)\s+(.*?)\s*\x60{3}", raw, re.S | re.I)):
+    rows = decode(agent.ask(parts))
+    if enhanced and isinstance(rows, dict) and rows.keys() == {"crops"}:
         if report:
             report("render")
-        details = render(scans, code[1])
+        details = render(scans, rows["crops"])
         if report:
             report("details" if details else "fallback", fragments=len(details))
-        raw = agent.ask([text("Обработка завершена. Повтор недоступен. Верни итоговый JSON-массив."), *map(image, details)])
-    rows = array(raw)
+        parts = [text("Обработка завершена. Повтор недоступен. Учитывай все исходные листы. Верни итоговый JSON-массив.")]
+        for sheet, rect, data in details:
+            parts.extend([text(f"Фрагмент fdiid={sheet}, x,y,w,h={rect}"), image(data)])
+        rows = decode(agent.ask(parts))
     groups = {i: [] for i in targets}
     blanks = set()
-    for row in rows:
+    for row in validate_rows(rows):
         i = row.get("fdiid")
         if type(i) is not int or i not in groups:
             raise ValueError("Лишняя запись или неверный fdiid")
