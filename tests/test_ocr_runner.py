@@ -85,7 +85,6 @@ class AgentTests(unittest.TestCase):
         bad = [[30, 31], [[30, 31], 0, 0, 5, 5], [30, 0, 0, 100, 81], [30, 0, 0, 1, 1, .5],
                [30, -1, 0, 5, 5], [33, 0, 0, 10, 10], [30, 0, 0, 1, False], [31, 0, 0, 1, 1, 2, 45]]
         self.assertEqual(ocr_canvas.render(scans, bad), [])
-        self.assertEqual(ocr_canvas.render(scans, [[30, 0, 0, 1, 1]] * 9), [])
         worker = agent()
         worker.ask.return_value = "\x60\x60\x60javascript\nemit(canvas)\n\x60\x60\x60"
         with self.assertRaises(ValueError):
@@ -100,6 +99,25 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(len(specs), 8)
         self.assertTrue(all(1 <= scale < 2 for _, _, scale, _, _ in specs))
         self.assertLessEqual(sum(int(680*s) * int(1780*s) for _, _, s, _, _ in specs), 24_000_000)
+
+    def test_each_sheet_gets_the_same_zoom_as_in_isolation(self):
+        with io.BytesIO() as data:
+            Image.new("L", (800, 2000)).save(data, "JPEG")
+            sources = {i: base64.b64encode(data.getvalue()) for i in range(10)}
+        crops = [[i, 40, 180, 680, 1780, 2] for i in sources]
+        self.assertEqual([s[2] for s in ocr_canvas.plan(sources, crops)], [2] * 10)
+        mixed = [crops[0], crops[1]] * 8 + [crops[0], crops[2]]
+        specs = list(ocr_canvas.plan(sources, mixed))
+        self.assertEqual([s[0] for s in specs], [0, 1] * 8 + [2])
+        for sheet in (0, 1, 2):
+            single = [c for c in mixed if c[0] == sheet][:8]
+            self.assertEqual([s for s in specs if s[0] == sheet], list(ocr_canvas.plan(sources, single)))
+
+    def test_encoded_bytes_are_limited_per_sheet(self):
+        scans = self.scans()
+        crops = [[i, 0, 0, 10, 10] for i in (30, 31, 30, 31)]
+        with patch.object(ocr_canvas, "MAX_BYTES_PER_SHEET", 1000):
+            self.assertEqual([r[0] for r in ocr_canvas.render(scans, crops)], [30, 31])
 
     def test_missing_or_unexpected_sheet_is_not_silently_accepted(self):
         worker = agent()

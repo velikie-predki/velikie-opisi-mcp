@@ -2,8 +2,13 @@
 import base64
 import io
 import math
+from collections import Counter
 
 from PIL import Image, ImageEnhance
+
+MAX_DETAILS_PER_SHEET = 8
+MAX_PIXELS_PER_SHEET = 24_000_000
+MAX_BYTES_PER_SHEET = 16_000_000
 
 
 def instruction(scans, targets):
@@ -17,16 +22,17 @@ def instruction(scans, targets):
 Вместо ответа верни только объект {"crops":[[fdiid,x,y,ширина,высота,масштаб,поворот,контраст],...]}.
 Координаты в пикселях от левого верхнего угла оригинала. Последние три числа необязательны:
 масштаб 1–4 (по умолчанию 2), поворот по часовой стрелке 0/90/180/270 (0), контраст 0.5–3 (1).
-До 8 фрагментов за один приём, до 4096 px по стороне и 24 Мп суммарно после увеличения.
+Один запрос на всю пачку. Для каждого fdiid отдельно до 8 фрагментов и 24 Мп суммарно
+после увеличения. Каждый фрагмент до 4096 px по стороне.
 Размеры по fdiid: """ + ", ".join(sizes) + ". Затем дай итоговый JSON-массив по основным листам " + str(targets) + "."
 
 
 def plan(sources, crops):
-    """Share the pixel budget between requested regions without downsampling."""
-    if not isinstance(crops, list) or len(crops) > 8:
-        return []
+    """Budget each source independently while keeping the requested order."""
+    if not isinstance(crops, list):
+        return
     regions = []
-    pixels = extra = 0
+    counts, pixels, extra = Counter(), Counter(), Counter()
     for spec in crops:
         if not isinstance(spec, list) or not 5 <= len(spec) <= 8:
             continue
@@ -36,24 +42,25 @@ def plan(sources, crops):
         if (sheet not in sources or x < 0 or y < 0 or not 0 < w <= 4096 or not 0 < h <= 4096
                 or not 1 <= zoom <= 4 or rotation not in (0, 90, 180, 270) or not 0.5 <= contrast <= 3):
             continue
-        if pixels + w * h > 24_000_000:
+        if counts[sheet] >= MAX_DETAILS_PER_SHEET or pixels[sheet] + w * h > MAX_PIXELS_PER_SHEET:
             continue
         with Image.open(io.BytesIO(base64.b64decode(sources[sheet], validate=True))) as page:
             if x + w > page.width or y + h > page.height:
                 continue
         zoom = min(zoom, 4096 / max(w, h))
-        pixels += w * h
-        extra += w * h * (zoom ** 2 - 1)
+        counts[sheet] += 1
+        pixels[sheet] += w * h
+        extra[sheet] += w * h * (zoom ** 2 - 1)
         regions.append((sheet, (x, y, w, h), zoom, rotation, contrast))
-    fraction = min(1, (24_000_000 - pixels) / extra) if extra else 1
     for sheet, rect, zoom, rotation, contrast in regions:
+        fraction = min(1, (MAX_PIXELS_PER_SHEET - pixels[sheet]) / extra[sheet]) if extra[sheet] else 1
         yield sheet, rect, math.sqrt(1 + fraction * (zoom ** 2 - 1)), rotation, contrast
 
 
 def render(scans, crops):
     sources = {s["image_id"]: s["image_base64"] for s in scans}
     reply = []
-    size = 0
+    size = Counter()
     for sheet, rect, zoom, rotation, contrast in plan(sources, crops):
         x, y, w, h = rect
         with Image.open(io.BytesIO(base64.b64decode(sources[sheet], validate=True))) as page:
@@ -66,8 +73,8 @@ def render(scans, crops):
             part = ImageEnhance.Contrast(part).enhance(contrast)
         with io.BytesIO() as output:
             part.save(output, format="JPEG", quality=95)
-            if size + output.tell() > 16_000_000:
+            if size[sheet] + output.tell() > MAX_BYTES_PER_SHEET:
                 continue
-            size += output.tell()
+            size[sheet] += output.tell()
             reply.append((sheet, rect, base64.b64encode(output.getvalue()).decode("ascii")))
     return reply
