@@ -1003,6 +1003,8 @@ def configure_fields(target_id: int, target_type: Literal[0, 1], action: Literal
     resetAfterInsert, focusAfterInsert), 1=документ (нужен data_type_id;
     dbColNum, fieldTitle, fieldTitleShort, fieldType, showOrder, sortId, fieldMeaning,
     inherit, fieldWidth/Height, tooltipGroup, newRow и остальные настройки сайта).
+    Для документов fieldMeaning=1 обозначает номер листа, 2 — заголовок группы
+    для контекста между пачками MCP, 0 — поле без специальной роли.
     В update/delete каждый объект содержит id КОНФИГУРАЦИИ. Переименование dbColNum
     переносит содержимое штатным обработчиком. Перед изменением читайте admin_list
     с entity=inventory_fields/document_fields и родительскими iid или did/dtid.

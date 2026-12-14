@@ -9,6 +9,7 @@ from PIL import Image, ImageEnhance
 MAX_DETAILS_PER_SHEET = 8
 MAX_PIXELS_PER_SHEET = 24_000_000
 MAX_BYTES_PER_SHEET = 16_000_000
+MAX_DETAIL_EDGE = 2000
 
 
 def instruction(scans, targets):
@@ -23,7 +24,7 @@ def instruction(scans, targets):
 Координаты в пикселях от левого верхнего угла оригинала. Последние три числа необязательны:
 масштаб 1–4 (по умолчанию 2), поворот по часовой стрелке 0/90/180/270 (0), контраст 0.5–3 (1).
 Один запрос на всю пачку. Для каждого fdiid отдельно до 8 фрагментов и 24 Мп суммарно
-после увеличения. Каждый фрагмент до 4096 px по стороне.
+после увеличения. Каждый фрагмент до """ + str(MAX_DETAIL_EDGE) + """ px по стороне.
 Размеры по fdiid: """ + ", ".join(sizes) + ". Затем дай итоговый JSON-массив по основным листам " + str(targets) + "."
 
 
@@ -42,19 +43,27 @@ def plan(sources, crops):
         if (sheet not in sources or x < 0 or y < 0 or not 0 < w <= 4096 or not 0 < h <= 4096
                 or not 1 <= zoom <= 4 or rotation not in (0, 90, 180, 270) or not 0.5 <= contrast <= 3):
             continue
-        if counts[sheet] >= MAX_DETAILS_PER_SHEET or pixels[sheet] + w * h > MAX_PIXELS_PER_SHEET:
+        if counts[sheet] >= MAX_DETAILS_PER_SHEET:
             continue
         with Image.open(io.BytesIO(base64.b64decode(sources[sheet], validate=True))) as page:
             if x + w > page.width or y + h > page.height:
                 continue
-        zoom = min(zoom, 4096 / max(w, h))
+            # Validate the original request first. Only the added margin may cross an edge.
+            dx, dy = round(w / 4), round(h / 4)
+            right, bottom = min(page.width, x + w + dx), min(page.height, y + h + dy)
+            x, y = max(0, x - dx), max(0, y - dy)
+            w, h = right - x, bottom - y
+        if pixels[sheet] + w * h > MAX_PIXELS_PER_SHEET:
+            continue
+        zoom = min(zoom, MAX_DETAIL_EDGE / max(w, h))
         counts[sheet] += 1
         pixels[sheet] += w * h
-        extra[sheet] += w * h * (zoom ** 2 - 1)
+        extra[sheet] += w * h * max(0, zoom ** 2 - 1)
         regions.append((sheet, (x, y, w, h), zoom, rotation, contrast))
     for sheet, rect, zoom, rotation, contrast in regions:
         fraction = min(1, (MAX_PIXELS_PER_SHEET - pixels[sheet]) / extra[sheet]) if extra[sheet] else 1
-        yield sheet, rect, math.sqrt(1 + fraction * (zoom ** 2 - 1)), rotation, contrast
+        scale = zoom if zoom <= 1 else math.sqrt(1 + fraction * (zoom ** 2 - 1))
+        yield sheet, rect, scale, rotation, contrast
 
 
 def render(scans, crops):

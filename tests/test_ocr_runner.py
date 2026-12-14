@@ -74,7 +74,10 @@ class AgentTests(unittest.TestCase):
         self.assertEqual([p["data"] for p in first if p["type"] == "image"],
                          [s["image_base64"] for s in batch["images"]])
         self.assertEqual(len(second), 5)
-        for pos, sheet, size, channel in [(1, 31, (40, 80), 2), (3, 30, (40, 20), 0)]:
+        self.assertIn("2000 px", first[0]["text"])
+        self.assertIn("x,y,w,h=(0, 5, 60, 30)", second[1]["text"])
+        self.assertIn("x,y,w,h=(0, 0, 26, 14)", second[3]["text"])
+        for pos, sheet, size, channel in [(1, 31, (60, 120), 2), (3, 30, (52, 28), 0)]:
             self.assertIn(f"fdiid={sheet}", second[pos]["text"])
             with Image.open(io.BytesIO(base64.b64decode(second[pos+1]["data"]))) as img:
                 self.assertEqual(img.size, size)
@@ -95,16 +98,26 @@ class AgentTests(unittest.TestCase):
         with io.BytesIO() as data:
             Image.new("L", (800, 2000)).save(data, "JPEG")
             sources = {30: base64.b64encode(data.getvalue())}
-        specs = list(ocr_canvas.plan(sources, [[30, 40, 180, 680, 1780, 2]] * 8))
+        specs = list(ocr_canvas.plan(sources, [[30, 40, 180, 680, 800, 2]] * 8))
         self.assertEqual(len(specs), 8)
         self.assertTrue(all(1 <= scale < 2 for _, _, scale, _, _ in specs))
-        self.assertLessEqual(sum(int(680*s) * int(1780*s) for _, _, s, _, _ in specs), 24_000_000)
+        self.assertLessEqual(sum(int(w*s) * int(h*s) for _, (_, _, w, h), s, _, _ in specs), 24_000_000)
+
+    def test_margin_before_scale_and_rotation(self):
+        with io.BytesIO() as data:
+            Image.new("L", (1400, 2400)).save(data, "JPEG")
+            scans = [dict(image_id=30, image_base64=base64.b64encode(data.getvalue()))]
+        details = ocr_canvas.render(scans, [[30, 900, 1600, 500, 800, 4, 90], [30, 0, 0, 1200, 2400, 2]])
+        self.assertEqual([d[1] for d in details], [(775, 1400, 625, 1000), (0, 0, 1400, 2400)])
+        for _, _, data in details:
+            with Image.open(io.BytesIO(base64.b64decode(data))) as img:
+                self.assertEqual(max(img.size), 2000)
 
     def test_each_sheet_gets_the_same_zoom_as_in_isolation(self):
         with io.BytesIO() as data:
             Image.new("L", (800, 2000)).save(data, "JPEG")
             sources = {i: base64.b64encode(data.getvalue()) for i in range(10)}
-        crops = [[i, 40, 180, 680, 1780, 2] for i in sources]
+        crops = [[i, 40, 180, 680, 600, 2] for i in sources]
         self.assertEqual([s[2] for s in ocr_canvas.plan(sources, crops)], [2] * 10)
         mixed = [crops[0], crops[1]] * 8 + [crops[0], crops[2]]
         specs = list(ocr_canvas.plan(sources, mixed))
