@@ -47,6 +47,17 @@ class ScanSkillInstallTests(unittest.TestCase):
         self.apply(scan_skill_edits(destination, next_asset))
         self.assertTrue((destination / "SKILL.md").read_text(encoding="utf-8").endswith("Updated instructions.\n"))
 
+    def test_metric_setup_is_installed_with_the_scan_skill(self):
+        destination = self.home / SCAN_SKILL
+        edits = scan_skill_edits(destination, asset)
+        main = edits[destination / "SKILL.md"].decode()
+        guide = edits[destination / "references/metric-books.md"].decode()
+        for term in ("references/metric-books.md", "docInstruction", "fieldMeaning=2", "document_fields"):
+            self.assertIn(term, main)
+        for term in ("dbColNum", "fieldMeaning=1", "fieldMeaning=2", "ДД.ММ.ГГГГ", "№+пол"):
+            self.assertIn(term, guide)
+        self.assertEqual(sum(line.startswith("[МК dtid=") for line in guide.splitlines()), 3)
+
     def test_preserves_personal_codex_copy_and_uses_claude_profile_override(self):
         codex = self.home / "codex-config"
         claude = self.home / "claude-config"

@@ -39,4 +39,7 @@ velikie_opisi_mcp = ["ocr_monitor.html"]
 "share/velikie-opisi-mcp/skills/codex/vo-getlimits" = ["skills/codex/vo-getlimits/SKILL.md"]
 "share/velikie-opisi-mcp/skills/claude/recognize-inventory" = ["skills/claude/recognize-inventory/SKILL.md"]
 "share/velikie-opisi-mcp/skills/velikie-opisi-scans" = ["skills/velikie-opisi-scans/SKILL.md"]
-"share/velikie-opisi-mcp/skills/velikie-opisi-scans/references" = ["skills/velikie-opisi-scans/references/site-operations.md"]
+"share/velikie-opisi-mcp/skills/velikie-opisi-scans/references" = [
+    "skills/velikie-opisi-scans/references/site-operations.md",
+    "skills/velikie-opisi-scans/references/metric-books.md",
+]
