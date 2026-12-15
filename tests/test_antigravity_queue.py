@@ -38,12 +38,21 @@ class AntigravityQueueTests(unittest.TestCase):
         self.assertEqual(queue.enqueue(self.state, queue.targets("/recognize-inventory 2\n/recognize-inventory 8 jid=13")), 1)
         self.assertEqual(queue.claim(self.state, NOW, {})["state"], "busy")
         queue.finish(self.state, active["ticket"], "more", NOW)
-        self.assertEqual(queue.claim(self.state, NOW + 1, quotas())["reason"], "usage_settling")
-        again = queue.claim(self.state, NOW + 61, quotas())
+        again = queue.claim(self.state, NOW + 1, quotas())
         self.assertEqual(again["target"]["inventory_id"], 2)
-        queue.finish(self.state, again["ticket"], "complete", NOW + 65)
-        self.assertEqual(queue.claim(self.state, NOW + 126, quotas())["target"]["inventory_id"], 3)
+        queue.finish(self.state, again["ticket"], "complete", NOW + 5)
+        self.assertEqual(queue.claim(self.state, NOW + 6, quotas())["target"]["inventory_id"], 3)
         self.assertEqual(self.state["jobs"][2]["target"]["jid"], 13)
+
+    def test_skips_settling_only_when_both_quota_windows_exceed_thirty_percent(self):
+        self.state["last_batch_at"] = NOW
+        self.assertIsNone(queue.quota_gate(self.state, NOW + 1, quotas(short=0.301, weekly=0.301)))
+        for short, weekly in ((0.30, 0.9), (0.9, 0.30), (0.1, 0.2)):
+            with self.subTest(short=short, weekly=weekly):
+                state = {**self.state, "samples": {}}
+                wait = queue.quota_gate(state, NOW + 1, quotas(short=short, weekly=weekly))
+                self.assertEqual(wait["reason"], "usage_settling")
+                self.assertEqual(wait["retry_at"], NOW + 60)
 
     def test_zero_waits_for_both_actual_resets(self):
         self.state["last_batch_at"] = NOW
