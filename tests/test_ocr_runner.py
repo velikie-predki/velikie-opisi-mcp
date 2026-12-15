@@ -3,7 +3,9 @@ import io
 from contextlib import nullcontext
 from datetime import datetime, timezone, timedelta
 import json
+import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch, Mock
@@ -12,6 +14,56 @@ from PIL import Image
 from velikie_opisi_mcp import ocr_canvas
 
 from velikie_opisi_mcp import antigravity_queue as queue, ocr_agent as ocr, ocr_monitor, ocr_runner as runner, server
+
+
+class DesktopLoginTests(unittest.TestCase):
+    def test_uses_current_login_before_searching_for_desktop(self):
+        with patch.object(ocr, "login_status", return_value=True), patch.object(ocr, "desktop_bus_addresses") as desktop:
+            self.assertEqual(ocr.require_login(use_desktop=True), {})
+        desktop.assert_not_called()
+
+    def test_uses_signed_in_desktop_and_keeps_existing_environment(self):
+        key = "DBUS_SESSION_BUS_ADDRESS"
+        current = {"HOME": "test-home", key: "unix:path=user-bus"}
+        desktop = "unix:path=desktop-bus"
+        with patch.object(ocr, "environment", return_value=current), \
+                patch.object(ocr, "desktop_bus_addresses", return_value=[current[key], desktop]), \
+                patch.object(ocr, "login_status", side_effect=[False, True]) as status:
+            self.assertEqual(ocr.require_login(use_desktop=True), {key: desktop})
+        self.assertEqual([call.args[0] for call in status.call_args_list], [current, {**current, key: desktop}])
+        self.assertEqual(current[key], "unix:path=user-bus")
+
+    def test_still_requires_login_when_desktop_is_signed_out(self):
+        with patch.object(ocr, "desktop_bus_addresses", return_value=["unix:path=desktop-bus"]), \
+                patch.object(ocr, "cli", return_value="agy"), \
+                patch.object(ocr.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+            with self.assertRaises(ocr.LoginRequired):
+                ocr.require_login(use_desktop=True)
+        self.assertEqual(run.call_count, 2)
+
+    def test_discovers_only_own_graphical_antigravity(self):
+        with TemporaryDirectory() as directory:
+            proc = Path(directory)
+            for pid in range(1, 7):
+                path = proc / str(pid)
+                path.mkdir()
+                (path / "comm").write_bytes(b"other\n" if pid == 3 else b"antigravity\n")
+                home = b"other-home" if pid == 4 else b"test-home"
+                address = b"tcp:remote" if pid == 6 else f"unix:path=bus-{pid}".encode()
+                display = b"" if pid == 5 else b"wayland-0"
+                (path / "environ").write_bytes(b"HOME=" + home + b"\0WAYLAND_DISPLAY=" + display
+                                               + b"\0DBUS_SESSION_BUS_ADDRESS=" + address + b"\0")
+            stat = Path.stat
+
+            def process_stat(path, **kwargs):
+                if path.parent == proc:
+                    return Mock(st_uid=2000 if path.name == "2" else 1000)
+                return stat(path, **kwargs)
+
+            with patch.object(ocr.sys, "platform", "linux"), patch.object(os, "geteuid", return_value=1000, create=True), \
+                    patch.object(ocr, "Path", return_value=proc), patch.object(ocr.Path, "home", return_value="test-home"), \
+                    patch.object(Path, "stat", process_stat):
+                self.assertEqual(list(ocr.desktop_bus_addresses()), ["unix:path=bus-1"])
 
 
 OWNER = "12345678-1234-1234-1234-123456789000"
@@ -334,7 +386,7 @@ class ControllerTests(unittest.TestCase):
         self.client.site = "test"
         self.enterContext(patch("velikie_opisi_mcp.client.Client", return_value=self.client))
         self.enterContext(patch.object(ocr, "cli"))
-        self.login = self.enterContext(patch.object(ocr, "require_login"))
+        self.login = self.enterContext(patch.object(ocr, "require_login", return_value={}))
         self.monitor = self.enterContext(patch.object(runner, "launch_monitor", return_value="http://127.0.0.1:1234/example/"))
         return self.enterContext(patch.object(runner.subprocess, "Popen"))
 
@@ -350,11 +402,14 @@ class ControllerTests(unittest.TestCase):
         spawn.assert_not_called()
         self.assertEqual(runner.control("status", OWNER)["hold"], "auth")
         self.login.side_effect = None
+        self.login.return_value = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=desktop-bus"}
         result = server.inventory_recognition_queue("resume", OWNER, with_monitor=False)
         self.assertTrue(result["started"])
         self.assertEqual(result["current"]["batch_id"], "a"*32)
         self.assertNotIn("monitor_url", result)
         self.monitor.assert_not_called()
+        self.login.assert_called_with(use_desktop=True)
+        self.assertEqual(spawn.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"], "unix:path=desktop-bus")
 
     def test_monitor_labels_follow_the_object_without_becoming_ocr_arguments(self):
         self.controls()

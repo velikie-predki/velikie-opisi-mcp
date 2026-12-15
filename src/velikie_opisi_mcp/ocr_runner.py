@@ -227,8 +227,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
                         raise ValueError("Дождитесь остановки текущей пачки")
     finally:
         client.close()
-    if action == "resume":
-        ocr.require_login()
+    login_env = ocr.require_login(use_desktop=True) if action == "resume" else {}
     launch = False
     with queue.session(conversation) as state:
         if state.setdefault("site", site) != site:
@@ -287,10 +286,13 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
         record(conversation, action, count=len(pending))
     if launch:
         args = [sys.executable, "-m", "velikie_opisi_mcp.ocr_runner", conversation, action]
+        env = {**os.environ, **login_env} if site is not None or login_env else None
+        if site is not None:
+            env["VO_URL"] = site
         proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=os.name != "nt",
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                                env={**os.environ, "VO_URL": site} if site is not None else None)
+                                env=env)
         # Reap children in long-lived stdio servers. A second process exits at the exclusive lock.
         import threading
         threading.Thread(target=proc.wait, daemon=True).start()

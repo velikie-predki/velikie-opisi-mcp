@@ -10,3 +10,6 @@ RuntimeDirectory=velikie-opisi-ocr-monitor
 RuntimeDirectoryMode=0700
 UMask=0077
 StandardOutput=null
+
+[Install]
+WantedBy=default.target

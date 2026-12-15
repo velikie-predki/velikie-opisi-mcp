@@ -8,6 +8,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -77,16 +78,57 @@ class LoginRequired(RuntimeError):
     pass
 
 
-def require_login():
+def desktop_bus_addresses():
+    if not sys.platform.startswith("linux"):
+        return
+    fields = {b"HOME", b"DISPLAY", b"WAYLAND_DISPLAY", b"DBUS_SESSION_BUS_ADDRESS"}
+    home = os.fsencode(Path.home())
+    uid = os.geteuid()
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            if process.stat().st_uid != uid or (process / "comm").read_bytes().strip() != b"antigravity":
+                continue
+            desktop = {}
+            for field in (process / "environ").read_bytes().split(b"\0"):
+                key, _, value = field.partition(b"=")
+                if key in fields:
+                    desktop[key] = value
+        except OSError:
+            # A desktop process can exit while /proc is being enumerated.
+            continue
+        address = desktop.get(b"DBUS_SESSION_BUS_ADDRESS", b"")
+        if desktop.get(b"HOME") == home and (desktop.get(b"DISPLAY") or desktop.get(b"WAYLAND_DISPLAY")) \
+                and address.startswith(b"unix:"):
+            yield os.fsdecode(address)
+
+
+def login_status(env):
     try:
-        result = subprocess.run([cli(), "login", "--status"], env=environment(), capture_output=True, timeout=15,
+        result = subprocess.run([cli(), "login", "--status"], env=env, capture_output=True, timeout=15,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     except subprocess.TimeoutExpired:
         raise NetworkFailure("wait_cli") from None
-    if result.returncode == 1:
-        raise LoginRequired("auth")
-    if result.returncode:
+    if result.returncode not in (0, 1):
         raise RuntimeError("Не удалось проверить вход в Antigravity CLI.")
+    return result.returncode == 0
+
+
+def require_login(*, use_desktop=False):
+    env = environment()
+    if login_status(env):
+        return {}
+    if use_desktop:
+        key = "DBUS_SESSION_BUS_ADDRESS"
+        checked = {env.get(key)}
+        for address in desktop_bus_addresses():
+            if address in checked:
+                continue
+            checked.add(address)
+            if login_status({**env, key: address}):
+                return {key: address}
+    raise LoginRequired("auth")
 
 
 class PromptTimeout(NetworkFailure):
