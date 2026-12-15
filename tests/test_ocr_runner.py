@@ -304,7 +304,7 @@ class ControllerTests(unittest.TestCase):
         self.enterContext(patch.object(queue, "NORMAL_SETTLE", 0))
         reset = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
         self.enterContext(patch.object(ocr, "quotas", return_value={
-            k: {"reset_time":reset, "remaining_fraction":0.9} for k in queue.THRESHOLDS}))
+            k: {"reset_time":reset, "remaining_fraction":0.9} for k in queue.QUOTA_BUCKETS}))
         self.workers = []
         def worker(*args):
             self.workers.append(agent())
@@ -668,6 +668,22 @@ class ControllerTests(unittest.TestCase):
         self.assertNotIn("test-image", str(parts[0]))
         self.assertEqual(parts[-1], ocr.image("test-image"))
         self.assertTrue(runner.review_pending(dict(document_review_pending=True)))
+
+    def test_inventory_review_uses_current_scan_and_sends_a_bound_decision(self):
+        task = dict(review_id=11, target=dict(inventory_id=3, dtype=0, jid=72))
+        window = dict(stage="review", prompt="Review", tasks=[dict(id="0")], batch_id="e"*32, image_id=2,
+                      scan_ids=[2], images=[dict(image_id=2, image_base64="test-image")])
+        self.request.side_effect = [dict(inventory_review=window, recognition_id=11),
+                                    dict(recognition_id=11, inventory_review_pending=True)]
+        worker = agent()
+        worker.ask.return_value = '[{"id":"0","edits":[],"fields":[],"languages":["RU"],"manual":0}]'
+        with patch.object(ocr, "isolated", return_value=nullcontext(worker)):
+            receipt = runner.review(task, runner.DEFAULT_MODEL, "low")
+        self.assertTrue(runner.review_pending(receipt))
+        self.assertEqual(worker.ask.call_args.args[0][-1], ocr.image("test-image"))
+        submission = self.request.call_args.args[0]
+        self.assertEqual((submission["recognition_id"], submission["batch_id"], submission["jid"]), (11, "e"*32, 72))
+        self.assertEqual(submission["results"][0]["image_id"], 2)
 
     def test_tree_preview_checks_rows_before_apply(self):
         task = dict(review_id=11, target=dict(inventory_id=3, dtype=1))

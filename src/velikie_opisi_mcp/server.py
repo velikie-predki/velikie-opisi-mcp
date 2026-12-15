@@ -448,6 +448,8 @@ async def _inventory_recognition(inventory_id: int, action: str, *, dtype: int =
               else {"did": inventory_id, "dtype": dtype, "jid": jid if jid is not None else -1})
     # Batch IDs and server receipts let the same request resume even if its response was lost.
     request = {"action": action, **target, **params}
+    if dtype == 0 and action in ("images", "exchange", "submit"):
+        request["inventory_review"] = True
     if recognition_id is not None:
         request["recognition_id"] = recognition_id
     if sheet_ids is not None:
@@ -489,8 +491,8 @@ def inventory_recognition_queue(
     """Личная очередь OCR через установленный Antigravity CLI. Только по команде владельца подписки.
     start — передать команды /recognize-inventory. При choice_required спросите пользователя,
     затем повторите с возвращёнными commands и run_choice=continue или new. Смена effort не означает согласия.
-    Для проверки завершённого документа без нового OCR используйте start, dtype=1 и recognition_id
-    в commands, run_choice=review или суффикс review=1. Исправления опубликованного слоя сохранятся отдельно.
+    Для продолжения сверки завершённой описи или документа используйте start и точный recognition_id
+    в commands, run_choice=review или суффикс review=1. Повторное распознавание не запускается.
     cancel — окончательно отменить текущий запуск по conversation и recognition_id с отметкой на сайте.
     Только по прямому указанию владельца. Принятые листы сохраняются. pause допускает resume.
     one — одна пачка. В App укажите UUID управляющей беседы. Вне App сохраните возвращённый
@@ -668,6 +670,26 @@ def _recognition_image_content(inventory_id: int, result: dict,
         content.append(TextContent(type="text", text=json.dumps(row, ensure_ascii=False)))
         content.append(ImageContent(type="image", data=data, mime_type="image/jpeg"))
     return content
+
+
+@app.tool(annotations=READ, structured_output=False)
+async def inventory_recognition_review(
+    inventory_id: Annotated[int, Field(strict=True, gt=0)],
+    recognition_id: RecognitionId,
+    jid: Annotated[int, Field(ge=1, le=0xffffffff)] | None = None,
+    sheet_ids: RecognitionSheetIds | None = None,
+    image_delivery: RecognitionImageDelivery = "inline",
+) -> list[TextContent | ImageContent]:
+    """Получить следующее задание итоговой сверки описи с конкретным сканом или предпросмотр правок.
+    Сдавайте решения через inventory_recognition_submit с batch_id, image_id и точным recognition_id.
+    На стадии preview сверяйте сводку и отправляйте [{"action":"apply"}]. Стадия done означает завершение.
+    """
+    status = await _inventory_recognition(inventory_id, "status", offset=0, limit=1, include_results=False,
+        jid=jid, recognition_id=recognition_id, sheet_ids=sheet_ids)
+    window = status.get("inventory_review")
+    if not window or status.get("requires_restart"):
+        raise ToolError("Сверка недоступна для этого запуска описи.")
+    return _recognition_image_content(inventory_id, {"recognition_id": recognition_id, "images": [], **window}, image_delivery)
 
 
 BenchmarkVariant = Annotated[str, Field(pattern=f"^{VARIANT_PATTERN}$")]

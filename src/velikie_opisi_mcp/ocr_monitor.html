@@ -46,7 +46,7 @@ const num=n=>n==null?'—':n.toLocaleString('ru-RU'), clock=t=>new Date(t*1000).
 const pct=n=>n==null?'—':num(n)+'%';
 function node(tag,txt){const el=document.createElement(tag);el.textContent=txt;return el}
 function label(q){return (q.name||'Очередь')+(q.run?' · запуск №'+q.run:'')+' · '+q.owner.slice(0,8)}
-function duration(t){return Math.floor(t/60)+' мин '+(t%60)+' с'}
+function duration(t){return (t>=3600?Math.floor(t/3600)+' ч ':'')+Math.floor(t%3600/60)+' мин '+(t%60)+' с'}
 let frozen=false,waiting=false,previous='',last='',snapshot;
 function show(data){
  const queues=data.queues,signature=JSON.stringify(queues.map(q=>[label(q),q.status]));
@@ -74,7 +74,8 @@ function show(data){
   const now=Math.floor(Date.now()/1000), notes=[];
   if(!picker.value)notes.push('Сводка по первой очереди списка');
   if(q.started)notes.push('Пачка открыта '+duration(Math.max(0,now-q.started)));
-  if(q.retry>now&&!q.hold)notes.push('Проверка через '+duration(q.retry-now));
+  if(q.quota_reset_at>now)notes.push('До обновления квоты '+duration(q.quota_reset_at-now));
+  else if(q.retry>now&&!q.hold)notes.push((q.quota_waiting?'Проверка квоты через ':'Проверка через ')+duration(q.retry-now));
   if(q.batch)notes.push('Пачка '+q.batch);
   notes.push('Очередь '+q.owner);
   $('info').textContent=notes.join('  ·  ');

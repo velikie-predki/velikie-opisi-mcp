@@ -104,12 +104,15 @@ def describe_queue(owner, state, last):
     progress = data if stage == "read" else receipt
     hold = state.get("hold")
     retry = state.get("next_check_at")
+    quota_wait = state.get("quota_wait") if retry and retry > time.time() else None
     if hold == "cancelled":
         status = "Отменено на сайте"
     elif hold:
         status = "Пауза · " + REASONS[reason(hold)]
     elif not current:
         status = "Завершено"
+    elif quota_wait:
+        status = "Квота исчерпана · ожидаем обновления"
     elif stage == "error":
         status = STAGES[stage]
     elif retry and retry > time.time():
@@ -128,6 +131,7 @@ def describe_queue(owner, state, last):
                 run=target.get("recognition_id") or
                 data.get("recognition_id") or receipt.get("recognition_id"), status=status, hold=bool(hold),
                 active=bool(active), started=active.get("started_at"), retry=retry, batch=item.get("batch_id"),
+                quota_waiting=bool(quota_wait), quota_reset_at=(quota_wait or {}).get("reset_at"),
                 updated=max(ts, active.get("started_at", 0), int(state.get("last_batch_at") or 0)),
                 count=len(jobs), done=sum(bool(j["done"]) for j in jobs),
                 recognized=progress.get("recognized"), total=progress.get("total"), rows=receipt.get("result_rows"),

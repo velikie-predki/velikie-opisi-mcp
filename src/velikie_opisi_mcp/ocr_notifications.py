@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import time
 from contextlib import closing
+from datetime import datetime
+from math import ceil
 from pathlib import Path
 
 SIDECAR = "velikie-opisi-ocr-notifications"
@@ -24,7 +26,7 @@ def initialize(db):
 def enqueue(db, conversation, jobs):
     completed = [item["receipt"] for item in jobs if not item.get("cancelled")
                  and (item.get("receipt") or {}).get("complete") is True
-                 and not item["receipt"].get("tree_review_pending") and not item["receipt"].get("document_review_pending")]
+                 and not any(item["receipt"].get(f"{kind}_review_pending") for kind in ("inventory", "document", "tree"))]
     if not completed:
         return False
     summary = [f"Очередь распознавания завершена. Обработано объектов: {len(completed)}"]
@@ -33,6 +35,12 @@ def enqueue(db, conversation, jobs):
         if all(type(count) is int and count >= 0 for count in counts):
             summary.append(f"{label}: {sum(counts)}")
     for receipt in completed:
+        inventory = receipt.get("inventory_review_summary")
+        if inventory:
+            summary.append(f"сверка описи №{receipt['recognition_id']} — листов {inventory['reviewed_sheets']}, "
+                           f"исправлений {inventory['changed']}, замечаний {inventory['manual']}")
+            if inventory.get("settings_pending"):
+                summary.append("остались настройки формы или языка")
         review = receipt.get("document_review_summary")
         if review:
             summary.append(f"проверка №{receipt['recognition_id']} — заполнено {review['filled']}, замечаний {review['manual']}")
@@ -45,6 +53,25 @@ def enqueue(db, conversation, jobs):
     db.execute("INSERT INTO ocr_notifications (conversation, message) VALUES (?, ?)",
                (conversation, ", ".join(summary) + "."))
     return True
+
+
+def enqueue_quota(db, conversation, wait):
+    initialize(db)
+    db.execute("INSERT INTO ocr_notifications (conversation, message) VALUES (?, ?)",
+               (conversation, quota_text(wait, time.time())))
+
+
+def quota_text(wait, now):
+    reset = wait["reset_at"]
+    target = reset or wait["retry_at"]
+    minutes = ceil(max(0, target - now) / 60)
+    when = datetime.fromtimestamp(target).astimezone().strftime("%d.%m %H:%M %Z")
+    left = f"{minutes // 60} ч {minutes % 60} мин" if minutes >= 60 else f"{minutes} мин"
+    if not minutes:
+        return "Квота распознавания была исчерпана. Срок ожидания истёк."
+    if reset:
+        return f"Квота распознавания исчерпана. Обновление {when}. На момент остановки оставалось {left}."
+    return f"Квота распознавания исчерпана. Сервис не сообщил время обновления. Следующая проверка через {left} ({when})."
 
 
 def wake(path: Path):

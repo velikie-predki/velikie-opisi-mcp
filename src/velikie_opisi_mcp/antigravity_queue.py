@@ -12,6 +12,7 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime
+from math import ceil
 from pathlib import Path
 
 if __package__:
@@ -22,12 +23,10 @@ else:
     from antigravity_usage import antigravity_surface, app_quota, valid_conversation
 
 
-THRESHOLDS = {"gemini-5h": (0.005, 0.20), "gemini-weekly": (0.005, 0.15)}
+QUOTA_BUCKETS = ("gemini-5h", "gemini-weekly")
 NORMAL_SETTLE = 60
-LOW_SETTLE = 180
-STABLE_SAMPLE = 60
 RECHECK = 120
-RESET_MARGIN = 60
+UNKNOWN_RESET_RECHECK = 600
 TARGET = re.compile(r"(?i)/?recognize-inventory\s+([1-9]\d{0,9})\b(.*)")
 MARKER = re.compile(r"VO_OCR_QUEUE:([0-9a-f-]{36}):([0-9a-f]{32})")
 BATCH = re.compile(r"[0-9a-f]{32}")
@@ -54,6 +53,7 @@ def session(conversation: str):
         state = json.loads(row[0]) if row else {"jobs": [], "active": None, "hold": None, "samples": {}}
         before = json.dumps(state)
         had_pending = job(state) is not None
+        previous_wait = state.get("quota_wait")
         yield state
         after = json.dumps(state)
         if after != before:
@@ -62,6 +62,11 @@ def session(conversation: str):
             chat = state.get("notification_chat")
             if had_pending and valid_conversation(chat) and not state["active"] and job(state) is None:
                 notify = ocr_notifications.enqueue(db, chat, state["jobs"][state.get("notification_start", 0):])
+            quota_wait = state.get("quota_wait")
+            if valid_conversation(chat) and quota_wait and (
+                    previous_wait is None or not previous_wait["reset_at"] and quota_wait["reset_at"]):
+                ocr_notifications.enqueue_quota(db, chat, quota_wait)
+                notify = True
     if notify:
         ocr_notifications.wake(path.with_suffix(".notify"))
 
@@ -145,7 +150,7 @@ def reset_timestamp(value: object) -> float:
 
 def record_quotas(state: dict, current: dict, now: float) -> dict:
     readings = {}
-    for bucket in THRESHOLDS:
+    for bucket in QUOTA_BUCKETS:
         entry = current.get(bucket) or {}
         reset = reset_timestamp(entry.get("reset_time"))
         remaining = entry.get("remaining_fraction")
@@ -168,27 +173,26 @@ def wait(reason: str, until: float, readings: dict | None = None) -> dict:
 
 def quota_gate(state: dict, now: float, current: dict) -> dict | None:
     readings = record_quotas(state, current, now)
+    zero = {key: value["reset"] for key, value in state["samples"].items()
+            if key in QUOTA_BUCKETS and value["reset"] > now and value["remaining"] == 0}
     if state.get("blocked_until", 0) > now:
-        return wait("quota_exhausted", state["blocked_until"], readings)
-    if len(readings) != len(THRESHOLDS):
+        reset = (state.get("quota_wait") or {}).get("reset_at")
+        return quota_wait(state, max(state["blocked_until"], *zero.values()) if zero else state["blocked_until"],
+                          max([reset or 0, *zero.values()]) or None, readings)
+    if zero:
+        reset = max(zero.values())
+        return quota_wait(state, reset, reset, readings)
+    if len(readings) != len(QUOTA_BUCKETS):
         return wait("quota_unavailable", now + RECHECK, readings)
-    blocked = [readings[key]["reset"] for key, (floor, _) in THRESHOLDS.items() if readings[key]["remaining"] <= floor]
-    if blocked:
-        return wait("quota_low", max(blocked) + RESET_MARGIN, readings)
-
-    near_limit = any(readings[key]["remaining"] <= margin for key, (_, margin) in THRESHOLDS.items())
-    threshold = LOW_SETTLE if near_limit else NORMAL_SETTLE
-    settle = state.get("last_batch_at", 0) + threshold
+    settle = state.get("last_batch_at", 0) + NORMAL_SETTLE
     if settle > now:
         return wait("usage_settling", settle, readings)
-    if near_limit:
-        stable = state.get("stable_reading")
-        if not stable or stable["readings"] != readings:
-            state["stable_reading"] = {"at": now, "readings": readings}
-            return wait("usage_settling", now + STABLE_SAMPLE, readings)
-        if stable["at"] + STABLE_SAMPLE > now:
-            return wait("usage_settling", stable["at"] + STABLE_SAMPLE, readings)
     return None
+
+
+def quota_wait(state, retry_at, reset_at, readings=None):
+    state["quota_wait"] = {"reset_at": ceil(reset_at) if reset_at else None, "retry_at": ceil(retry_at)}
+    return wait("quota_exhausted", ceil(retry_at), readings)
 
 
 def claim(state: dict, now: float, current: dict) -> dict:
@@ -272,11 +276,12 @@ def retry_seconds(error: str) -> int:
 
 def exhaust(state: dict, now: float, error: str) -> None:
     duration = retry_seconds(error)
-    delay = duration + RESET_MARGIN if duration else 300
-    state["blocked_until"] = max(state.get("blocked_until", 0), now + delay)
-    state["next_check_at"] = int(state["blocked_until"])
+    known = [entry["reset"] for key, entry in state["samples"].items()
+             if entry["reset"] > now and (entry["remaining"] == 0 or key in error)]
+    reset = max([now + duration if duration else 0, *known]) or None
+    state["blocked_until"] = max(state.get("blocked_until", 0), reset or now + UNKNOWN_RESET_RECHECK)
+    state["next_check_at"] = quota_wait(state, state["blocked_until"], reset)["retry_at"]
     state["last_batch_at"] = now
-    state.pop("stable_reading", None)
 
 
 def active_job(state: dict, ticket: str) -> dict:
@@ -293,7 +298,8 @@ def finish(state: dict, ticket: str, outcome: str, now: float, detail: str = "")
             state.setdefault("media_pending", {})[worker] = ticket
         current.update(done=outcome == "complete", batch_id=None)
         state["last_batch_at"] = now
-        state.pop("stable_reading", None)
+        state.pop("quota_wait", None)
+        state.pop("blocked_until", None)
     elif outcome == "quota":
         remove_scans(current)
         exhaust(state, now, detail)

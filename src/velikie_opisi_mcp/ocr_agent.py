@@ -164,7 +164,9 @@ class Agent:
                     detail = str(error.get("message"))
                     if QUOTA_ERROR.search(detail):
                         reset = re.search(r"resets? in\s+(?:\d+\s*[hms]\s*){1,3}", detail, re.I)
-                        raise RuntimeError("quota exhausted " + (reset[0] if reset else ""))
+                        bucket = ("gemini-weekly" if re.search(r"weekly|недельн", detail, re.I) else
+                                  "gemini-5h" if re.search(r"five.hour|5.hour|пятичасов|5-часов", detail, re.I) else "")
+                        raise RuntimeError("quota exhausted " + bucket + (" " + reset[0] if reset else ""))
                     if method == "session/prompt" and error.get("code") == -32602 and not self.chunks:
                         raise InvalidPrompt("Antigravity CLI: session/prompt (-32602)")
                     if method == "session/prompt" and (issue := network_issue(detail)):

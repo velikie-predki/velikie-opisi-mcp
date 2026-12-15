@@ -45,22 +45,39 @@ class AntigravityQueueTests(unittest.TestCase):
         self.assertEqual(queue.claim(self.state, NOW + 126, quotas())["target"]["inventory_id"], 3)
         self.assertEqual(self.state["jobs"][2]["target"]["jid"], 13)
 
-    def test_late_debit_restarts_stabilization_and_low_quota_waits_for_both(self):
+    def test_zero_waits_for_both_actual_resets(self):
         self.state["last_batch_at"] = NOW
-        self.assertEqual(queue.quota_gate(self.state, NOW + 1, quotas(short=0.13))["retry_at"], NOW + 180)
-        self.assertEqual(queue.quota_gate(self.state, NOW + 181, quotas(short=0.13))["retry_at"], NOW + 241)
-        low = queue.quota_gate(self.state, NOW + 241, quotas(short=0.004, weekly=0.005))
-        self.assertEqual(low["reason"], "quota_low")
-        self.assertEqual(low["retry_at"], NOW + 5060)
+        self.assertEqual(queue.quota_gate(self.state, NOW + 1, quotas(short=0.13))["retry_at"], NOW + 60)
+        self.assertIsNone(queue.quota_gate(self.state, NOW + 61, quotas(short=0.004, weekly=0.005)))
+        low = queue.quota_gate(self.state, NOW + 241, quotas(short=0, weekly=0))
+        self.assertEqual(low["reason"], "quota_exhausted")
+        self.assertEqual(low["retry_at"], NOW + 5000)
+        self.assertEqual(self.state["quota_wait"]["reset_at"], NOW + 5000)
         # A delayed larger value in the same windows does not replace a lower value.
-        self.assertEqual(queue.quota_gate(self.state, NOW + 271, quotas())["retry_at"], NOW + 5060)
-        self.assertIsNone(queue.quota_gate(self.state, NOW + 5060, quotas(short_reset=NOW + 8000, weekly_reset=NOW + 9000)))
+        self.assertEqual(queue.quota_gate(self.state, NOW + 271, quotas())["retry_at"], NOW + 5000)
+        self.assertIsNone(queue.quota_gate(self.state, NOW + 5000, quotas(short_reset=NOW + 8000, weekly_reset=NOW + 9000)))
 
-    def test_stable_small_remainders_allow_next_batch(self):
+    def test_nonzero_remainder_allows_next_batch(self):
         queue.enqueue(self.state, queue.targets("/recognize-inventory 7"))
-        current = quotas(short=0.01, weekly=0.05)
-        self.assertEqual(queue.claim(self.state, NOW, current)["reason"], "usage_settling")
-        self.assertEqual(queue.claim(self.state, NOW + queue.STABLE_SAMPLE, current)["state"], "ready")
+        current = quotas(short=0.0001, weekly=0.0001)
+        self.assertEqual(queue.claim(self.state, NOW, current)["state"], "ready")
+
+    def test_quota_notification_is_durable_and_sent_once_with_wait(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(Path, "home", return_value=Path(work)):
+            with patch.object(notifications.time, "time", return_value=NOW), queue.session(UUID) as state:
+                state["notification_chat"] = UUID
+                queue.enqueue(state, queue.targets("/recognize-inventory 7"))
+                queue.claim(state, NOW, quotas(short=0))
+            with queue.session(UUID) as state:
+                queue.claim(state, NOW + 10, quotas(short=0))
+            with closing(sqlite3.connect(queue.queue_file())) as db, patch.object(notifications, "send") as send:
+                with patch.object(notifications.time, "time", return_value=NOW + 200):
+                    notifications.deliver(db)
+                    notifications.deliver(db)
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0], UUID)
+                self.assertIn("Квота распознавания исчерпана", send.call_args.args[1])
+                self.assertIn("9 мин", send.call_args.args[1])
 
     def test_separate_selections_of_one_job_are_not_deduplicated(self):
         commands = ("/recognize-inventory 12600 dtype=1 jid=163655 recognition_id=80 sheets=101,103\n"
@@ -163,8 +180,8 @@ class AntigravityQueueTests(unittest.TestCase):
             queue.finish(self.state, active["ticket"], "quota", NOW + 10, "Individual quota reached. Resets in 5m13s.")
             self.assertFalse(scans.exists())
             self.assertEqual(queue.checkpoint(current), str(result))
-            self.assertEqual(queue.claim(self.state, NOW + 350, quotas())["retry_at"], NOW + 383)
-            restored = queue.claim(self.state, NOW + 384, quotas())
+            self.assertEqual(queue.claim(self.state, NOW + 319, quotas())["retry_at"], NOW + 323)
+            restored = queue.claim(self.state, NOW + 324, quotas())
             self.assertEqual(restored["batch_id"], "a" * 32)
             self.assertEqual(restored["results_file"], str(result))
 
@@ -195,7 +212,7 @@ class AntigravityQueueTests(unittest.TestCase):
                                 error="RESOURCE_EXHAUSTED: Individual quota reached. Resets in 3h57m19s."))
             with queue.session(UUID) as state:
                 self.assertIsNone(state["active"])
-                self.assertEqual(state["blocked_until"], NOW + 14299)
+                self.assertEqual(state["blocked_until"], NOW + 14239)
                 self.assertEqual([j["target"]["inventory_id"] for j in state["jobs"]], [50])
 
     def test_finish_removes_acknowledged_files_and_stop_removes_worker_copies(self):
