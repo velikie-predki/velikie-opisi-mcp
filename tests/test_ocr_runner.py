@@ -31,6 +31,38 @@ def agent():
 
 
 class AgentTests(unittest.TestCase):
+    def test_only_completed_retry_from_current_turn_can_replace_broken_stream(self):
+        with TemporaryDirectory() as folder:
+            worker = object.__new__(ocr.Agent)
+            worker.logs = Path(folder)
+            worker.turns = 0
+            worker.id = OWNER
+            worker.chunks = []
+            broken = '[{"fdiid":30,"f1":"partial'
+            valid = '{"crops":[[30,0,0,10,10]]}'
+            def request(*args, **kwargs):
+                worker.chunks.extend([broken, "\n", valid])
+                return {"stopReason": "end_turn"}
+            worker.request = request
+            prompt = {"type":"USER_INPUT"}
+            failed = dict(type="PLANNER_RESPONSE", source="MODEL", status="ERROR", content=broken)
+            done = dict(failed, status="DONE", content=valid)
+            def write(steps):
+                (worker.logs / "transcript_full.jsonl").write_text("\n".join(map(json.dumps, steps)), encoding="utf-8")
+            write([prompt, failed, {"type":"ERROR_MESSAGE"}, done])
+            self.assertEqual(worker.ask([]), valid)
+            stream = broken + "\n" + valid
+            self.assertIsNone(worker.completed_retry(stream + "garbage"))
+            worker.turns = 2
+            self.assertIsNone(worker.completed_retry(stream))
+            write([prompt, done, prompt, failed, done])
+            self.assertEqual(worker.completed_retry(stream), valid)
+            for final in (failed, dict(done, content=broken), dict(done, error="blocked")):
+                write([prompt, done, prompt, failed, final])
+                self.assertIsNone(worker.completed_retry(stream))
+            write([prompt, done, prompt, done, done])
+            self.assertIsNone(worker.completed_retry(stream))
+
     def test_default_sends_whole_images_once_and_excludes_context(self):
         worker = agent()
         source = page()

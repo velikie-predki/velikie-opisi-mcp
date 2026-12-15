@@ -174,6 +174,45 @@ class Agent:
         answer = "".join(self.chunks).strip()
         if not answer:
             raise EmptyResponse("Пустой ответ")
+        try:
+            decode(answer)
+        except json.JSONDecodeError:
+            # ACP can stream a partial attempt and the CLI's successful retry as one message.
+            # Never salvage rows from a broken attempt or guess a boundary inside JSON.
+            for _ in range(6):
+                retry = self.completed_retry(answer)
+                if retry is not None:
+                    return retry
+                time.sleep(.1)
+            raise
+        return answer
+
+    def completed_retry(self, stream):
+        turn = 0
+        responses = []
+        try:
+            with (self.logs / "transcript_full.jsonl").open(encoding="utf-8") as log:
+                for line in log:
+                    step = json.loads(line)
+                    if step.get("type") == "USER_INPUT":
+                        turn += 1
+                        responses.clear()
+                    elif step.get("type") == "PLANNER_RESPONSE" and step.get("source") == "MODEL":
+                        responses.append(step)
+        except (OSError, ValueError):
+            return None
+        if turn != self.turns or len(responses) < 2 or any(r.get("status") != "ERROR" for r in responses[:-1]):
+            return None
+        last = responses[-1]
+        if last.get("status") != "DONE" or last.get("error") or not isinstance(last.get("content"), str):
+            return None
+        answer = last["content"].strip()
+        if not answer or not stream.endswith(answer):
+            return None
+        try:
+            decode(answer)
+        except json.JSONDecodeError:
+            return None
         return answer
 
 
