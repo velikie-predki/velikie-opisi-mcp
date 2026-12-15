@@ -539,6 +539,7 @@ def inventory_recognition_queue(
     model: str | None = None,
     run_choice: Literal["continue", "new", "review"] | None = None,
     recognition_id: RecognitionId | None = None,
+    with_monitor: bool = True,
 ) -> dict:
     """Личная очередь OCR через установленный Antigravity CLI. Только по команде владельца подписки.
     start — передать команды /recognize-inventory. При choice_required спросите пользователя,
@@ -553,9 +554,15 @@ def inventory_recognition_queue(
     Сразу выведите в чате monitor_url при started=true. Адрес доступен на машине очереди.
     monitor — получить новую ссылку на монитор указанной очереди.
     При monitor_error запуск очереди сохраняется. Получите ссылку отдельным действием monitor.
+    Если монитор уже открыт, with_monitor=false отключает выдачу новой ссылки.
+    Если login_required=true, войдите в Antigravity CLI на машине очереди и повторите resume.
     """
+    from .ocr_agent import LoginRequired
     from .ocr_runner import control
-    return control(action, conversation, commands, effort, model, run_choice, recognition_id)
+    try:
+        return control(action, conversation, commands, effort, model, run_choice, recognition_id, link_monitor=with_monitor)
+    except LoginRequired:
+        return {"conversation": conversation, "started": False, "login_required": True}
 
 
 @app.tool(annotations=READ)

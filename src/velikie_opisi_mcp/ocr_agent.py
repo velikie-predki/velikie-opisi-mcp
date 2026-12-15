@@ -73,6 +73,22 @@ class NetworkFailure(RuntimeError):
     """Only a safe category, never the provider's diagnostic or request."""
 
 
+class LoginRequired(RuntimeError):
+    pass
+
+
+def require_login():
+    try:
+        result = subprocess.run([cli(), "login", "--status"], env=environment(), capture_output=True, timeout=15,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    except subprocess.TimeoutExpired:
+        raise NetworkFailure("wait_cli") from None
+    if result.returncode == 1:
+        raise LoginRequired("auth")
+    if result.returncode:
+        raise RuntimeError("Не удалось проверить вход в Antigravity CLI.")
+
+
 class PromptTimeout(NetworkFailure):
     """The model did not finish the turn before the local deadline."""
 
@@ -100,7 +116,8 @@ def quotas():
         issue = network_issue((result.stderr + result.stdout).decode("utf-8", "replace"))
         if issue:
             raise NetworkFailure(issue)
-        raise RuntimeError("Недоступна подписка Antigravity CLI. Проверьте вход командой agy usage.")
+        require_login()
+        raise RuntimeError("Не удалось получить квоты подписки Antigravity CLI.")
     readings = {}
     for line in json.loads(result.stdout)["response"].splitlines():
         cells = line.split("\t")

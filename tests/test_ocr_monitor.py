@@ -7,11 +7,11 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
 
 from velikie_opisi_mcp import antigravity_queue as queue
-from velikie_opisi_mcp import ocr_events as log, ocr_monitor as monitor
+from velikie_opisi_mcp import ocr_events as log, ocr_monitor as monitor, ocr_runner
 
 
 OWNER = "12345678-1234-1234-1234-123456789000"
@@ -193,3 +193,53 @@ class MonitorTests(unittest.TestCase):
             finally:
                 http.shutdown()
                 worker.join(2)
+
+    def test_queue_controls_require_same_origin_and_the_matching_queue(self):
+        other = OWNER[::-1]
+        for owner in (OWNER, other):
+            with queue.session(owner) as state:
+                queue.enqueue(state, queue.targets("/recognize-inventory 30 recognition_id=42"))
+                state["site"] = "https://inv.velikie.org"
+        profile = {"command": "mcp-launcher"}
+        with monitor.server(OWNER) as http, patch.object(ocr_runner, "control") as dispatch, \
+                patch.object(monitor, "queue_profile", return_value=profile), \
+                patch.object(monitor, "control_through_profile", new_callable=AsyncMock) as configured:
+            worker = threading.Thread(target=http.serve_forever, daemon=True)
+            worker.start()
+            self.addCleanup(worker.join, 2)
+            try:
+                def request(action, *, owner=OWNER, run=None, origin=None, host=None, route=None):
+                    with closing(HTTPConnection(http.address, timeout=3)) as conn:
+                        conn.request("POST", route or http.base + "control",
+                                     body=json.dumps(dict(owner=owner, action=action, recognition_id=run)),
+                                     headers={"Content-Type":"application/json", "Host":host or http.address,
+                                              "Origin":origin or "http://" + http.address})
+                        reply = conn.getresponse()
+                        return reply.status, reply.read()
+
+                self.assertEqual(request("pause", origin="https://some-other-site.invalid")[0], 403)
+                self.assertEqual(request("pause", host="bad.invalid")[0], 403)
+                self.assertEqual(request("pause", route="/control")[0], 404)
+                self.assertEqual(request("pause", owner=other)[0], 404)
+                self.assertEqual(request("cancel")[0], 400)
+                dispatch.assert_not_called()
+                dispatch.return_value = {"active": True}
+                self.assertEqual(request("pause")[0], 200)
+                dispatch.assert_called_once_with("pause", conversation=OWNER, recognition_id=None,
+                                                  site="https://inv.velikie.org", link_monitor=False)
+                dispatch.reset_mock()
+                configured.return_value = {"login_required": True}
+                status, body = request("resume")
+                self.assertEqual(status, 409)
+                self.assertTrue(json.loads(body)["login_required"])
+                dispatch.assert_not_called()
+                configured.return_value = {"started": True}
+                self.assertEqual(request("resume")[0], 200)
+                configured.assert_awaited_with(profile, {"action": "resume", "conversation": OWNER, "with_monitor": False})
+                configured.return_value = {"cancelled": True}
+                self.assertEqual(request("cancel", run=42)[0], 200)
+                configured.assert_awaited_with(profile, {"action": "cancel", "conversation": OWNER, "with_monitor": False,
+                                                       "recognition_id": 42})
+                dispatch.assert_not_called()
+            finally:
+                http.shutdown()

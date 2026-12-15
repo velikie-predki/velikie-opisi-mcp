@@ -334,8 +334,27 @@ class ControllerTests(unittest.TestCase):
         self.client.site = "test"
         self.enterContext(patch("velikie_opisi_mcp.client.Client", return_value=self.client))
         self.enterContext(patch.object(ocr, "cli"))
+        self.login = self.enterContext(patch.object(ocr, "require_login"))
         self.monitor = self.enterContext(patch.object(runner, "launch_monitor", return_value="http://127.0.0.1:1234/example/"))
         return self.enterContext(patch.object(runner.subprocess, "Popen"))
+
+    def test_monitor_resume_keeps_the_checkpoint_if_cli_login_is_required(self):
+        spawn = self.controls()
+        self.enqueue("/recognize-inventory 30 recognition_id=42")
+        with queue.session(OWNER) as state:
+            state.update(site="test", hold="auth")
+            queue.job(state)["batch_id"] = "a"*32
+        self.login.side_effect = ocr.LoginRequired("auth")
+        result = server.inventory_recognition_queue("resume", OWNER, with_monitor=False)
+        self.assertTrue(result["login_required"])
+        spawn.assert_not_called()
+        self.assertEqual(runner.control("status", OWNER)["hold"], "auth")
+        self.login.side_effect = None
+        result = server.inventory_recognition_queue("resume", OWNER, with_monitor=False)
+        self.assertTrue(result["started"])
+        self.assertEqual(result["current"]["batch_id"], "a"*32)
+        self.assertNotIn("monitor_url", result)
+        self.monitor.assert_not_called()
 
     def test_monitor_labels_follow_the_object_without_becoming_ocr_arguments(self):
         self.controls()

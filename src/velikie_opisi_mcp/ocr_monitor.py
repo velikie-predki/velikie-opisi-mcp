@@ -1,5 +1,6 @@
-"""Read-only local OCR monitor. No MCP requests, credentials or model access."""
+"""Local OCR monitor and controls for existing queues."""
 import argparse
+import asyncio
 from concurrent.futures import Future
 from contextlib import closing, suppress
 from datetime import datetime
@@ -17,7 +18,8 @@ from threading import Thread
 import time
 import webbrowser
 
-from . import antigravity_queue as queue
+from . import antigravity_queue as queue, ocr_agent
+from .credentials import DEFAULT_URL, site_url
 from .ocr_events import log_file, target_name, reason, REASONS, STAGES
 
 
@@ -111,6 +113,8 @@ def describe_queue(owner, state, last):
     hold = state.get("hold")
     retry = state.get("next_check_at")
     quota_wait = state.get("quota_wait") if retry and retry > time.time() else None
+    current_run = (target.get("recognition_id") or item.get("review_id") or receipt.get("recognition_id")) if current else None
+    cancelling = bool(state.get("cancelling"))
     if hold == "cancelled":
         status = "Отменено на сайте"
     elif hold:
@@ -140,6 +144,10 @@ def describe_queue(owner, state, last):
     return dict(owner=owner, name=monitor_name(target_name(target), state.get("monitor_labels", {})),
                 run=target.get("recognition_id") or
                 data.get("recognition_id") or receipt.get("recognition_id"), status=status, hold=bool(hold),
+                login_required=reason(hold) == "auth", current_run=current_run,
+                can_pause=bool(current and not hold and not cancelling),
+                can_resume=bool(current and not cancelling and (hold or stage == "stop") and (not active or stage == "stop")),
+                can_cancel=type(current_run) is int and current_run > 0,
                 active=bool(active), started=active.get("started_at"), retry=retry, batch=item.get("batch_id"),
                 quota_waiting=bool(quota_wait), quota_reset_at=(quota_wait or {}).get("reset_at"),
                 updated=max(ts, active.get("started_at", 0), int(state.get("last_batch_at") or 0)),
@@ -177,6 +185,80 @@ def tail(follow):
         time.sleep(2)
 
 
+def queue_profile(site):
+    """Use the Antigravity MCP launcher, including its normal credential setup."""
+    path = Path.home() / ".gemini/config/mcp_config.json"
+    if not path.is_file():
+        return None
+    entries = json.loads(path.read_text(encoding="utf-8-sig")).get("mcpServers", {})
+    for name in ("velikie-opisi-public", "velikie-opisi-public-prod"):
+        entry = entries.get(name, {})
+        if entry.get("command") and site_url((entry.get("env") or {}).get("VO_URL", DEFAULT_URL)) == site:
+            return entry
+    return None
+
+
+async def control_through_profile(entry, arguments):
+    import anyio
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    configured = entry.get("env") or {}
+    site = site_url(configured.get("VO_URL", DEFAULT_URL))
+    env = os.environ.copy()
+    if site != site_url(env.get("VO_URL", DEFAULT_URL)):
+        env.pop("VO_API_KEY", None)
+    env.update(configured)
+    env["VO_URL"] = site
+    parameters = StdioServerParameters(command=entry["command"], args=entry.get("args", []), env=env)
+    with anyio.fail_after(150), open(os.devnull, "w") as errors:
+        async with stdio_client(parameters, errlog=errors) as (reader, writer):
+            async with ClientSession(reader, writer) as session:
+                await session.initialize()
+                result = await session.call_tool("inventory_recognition_queue", arguments)
+    if result.is_error:
+        raise RuntimeError("Сайт отклонил запрос")
+    data = result.structured_content
+    if data is None and len(result.content) == 1 and result.content[0].type == "text":
+        data = json.loads(result.content[0].text)
+    if not isinstance(data, dict):
+        raise RuntimeError("Сайт отклонил запрос")
+    return data
+
+
+def queue_action(owner, action, run):
+    from .ocr_runner import control
+
+    rows = read(queue.queue_file(), "SELECT state FROM queue WHERE conversation=?", (owner,))
+    if not rows:
+        return 404, {"message": "Очередь не найдена."}
+    state = json.loads(rows[0][0])
+    if not queue.job(state):
+        return 409, {"message": "В очереди нет незавершённых запусков."}
+    site = site_url(state.get("site") or os.environ.get("VO_URL", DEFAULT_URL))
+    profile = queue_profile(site) if action != "pause" else None
+    if profile:
+        args = {"action": action, "conversation": owner, "with_monitor": False}
+        if run is not None:
+            args["recognition_id"] = run
+        result = asyncio.run(control_through_profile(profile, args))
+    else:
+        if action != "pause" and "VO_API_KEY" in os.environ and site != site_url(os.environ.get("VO_URL", DEFAULT_URL)):
+            return 409, {"message": "Откройте монитор из профиля MCP, с которого была запущена очередь."}
+        result = control(action, conversation=owner, recognition_id=run, site=site, link_monitor=False)
+    if result.get("login_required"):
+        raise ocr_agent.LoginRequired("auth")
+    if action == "cancel":
+        message = "Запуск отменён на сайте." if result.get("cancelled") else "Этот запуск уже завершён."
+    elif action == "pause":
+        message = "Очередь остановится после текущей пачки." if result.get("active") else "Очередь на паузе."
+    elif result.get("started"):
+        message = "Очередь возобновлена."
+    else:
+        return 409, {"message": "Очередь ещё останавливается. Попробуйте после завершения пачки."}
+    return 200, {"message": message}
+
+
 class Monitor(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never log the private monitor URL.
@@ -193,14 +275,59 @@ class Monitor(BaseHTTPRequestHandler):
             if scoped and owner and owner != self.server.conversation:
                 return self.send_error(404)
             try:
-                body = json.dumps(snapshot(self.server.conversation or owner, scoped=scoped), ensure_ascii=False).encode()
+                data = snapshot(self.server.conversation or owner, scoped=scoped)
+                if scoped:
+                    data["scope"] = self.server.conversation
+                body = json.dumps(data, ensure_ascii=False).encode()
             except (sqlite3.Error, OSError, ValueError):
                 return self.send_error(503)
             content_type = "application/json"
         else:
             return self.send_error(404)
+        self.reply(200, body, content_type)
+
+    def do_POST(self):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 2048:
+                return self.send_error(400)
+            self.connection.settimeout(5)
+            raw = self.rfile.read(size)
+        except (OSError, ValueError):
+            return self.send_error(400)
+        if self.headers.get("Host") != self.server.address or self.headers.get("Origin") != "http://" + self.server.address:
+            return self.send_error(403)
+        if self.path != self.server.base + "control":
+            return self.send_error(404)
+        if self.headers.get_content_type() != "application/json":
+            return self.send_error(415)
+        try:
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                return self.send_error(400)
+            owner, action, run = body.get("owner"), body.get("action"), body.get("recognition_id")
+            if not queue.valid_conversation(owner) or action not in ("pause", "resume", "cancel"):
+                return self.send_error(400)
+            if (action == "cancel" and (type(run) is not int or run <= 0)) or (action != "cancel" and run is not None):
+                return self.send_error(400)
+        except ValueError:
+            return self.send_error(400)
+        if self.server.conversation and owner != self.server.conversation:
+            return self.send_error(404)
+        try:
+            status, result = queue_action(owner, action, run)
+        except ocr_agent.LoginRequired:
+            status, result = 409, {"message": "CLI требует входа. Выполните agy login --no-browser на машине монитора, затем возобновите очередь.",
+                                   "login_required": True}
+        except ocr_agent.NetworkFailure:
+            status, result = 503, {"message": "Не удалось проверить вход в Antigravity CLI. Повторите позже."}
+        except (sqlite3.Error, OSError, RuntimeError, ValueError, ExceptionGroup) as exc:
+            status, result = 409, {"message": REASONS[reason(exc)] + ". Проверьте состояние очереди и повторите."}
+        self.reply(status, json.dumps(result, ensure_ascii=False).encode(), "application/json")
+
+    def reply(self, status, body, content_type):
         self.server.seen = time.monotonic()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")

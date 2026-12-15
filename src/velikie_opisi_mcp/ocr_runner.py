@@ -160,7 +160,8 @@ def cancel_current(owner, client, recognition_id):
     return receipt
 
 
-def control(action, conversation=None, commands=None, effort=None, model=None, run_choice=None, recognition_id=None):
+def control(action, conversation=None, commands=None, effort=None, model=None, run_choice=None, recognition_id=None, *,
+            site=None, link_monitor=True):
     if not conversation:
         if action not in ("start", "one") or not commands:
             raise ValueError("Укажите ID очереди")
@@ -193,7 +194,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
     from .antigravity_usage import model_fields
     if model and model_fields(model).get("model") != model:
         raise ValueError("Invalid model ID")
-    client = Client()
+    client = Client() if site is None else Client(site)
     notification_chat = None
     labels = {}
     try:
@@ -226,6 +227,8 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
                         raise ValueError("Дождитесь остановки текущей пачки")
     finally:
         client.close()
+    if action == "resume":
+        ocr.require_login()
     launch = False
     with queue.session(conversation) as state:
         if state.setdefault("site", site) != site:
@@ -286,12 +289,14 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
         args = [sys.executable, "-m", "velikie_opisi_mcp.ocr_runner", conversation, action]
         proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=os.name != "nt",
-                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                                env={**os.environ, "VO_URL": site} if site is not None else None)
         # Reap children in long-lived stdio servers. A second process exits at the exclusive lock.
         import threading
         threading.Thread(target=proc.wait, daemon=True).start()
         result["started"] = True
-        result.update(monitor_link(conversation))
+        if link_monitor:
+            result.update(monitor_link(conversation))
     return result
 
 

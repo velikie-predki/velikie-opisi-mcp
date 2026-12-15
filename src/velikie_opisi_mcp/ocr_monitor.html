@@ -10,7 +10,8 @@ h1,h2,p{margin:0}h1{font-size:26px;letter-spacing:-.7px}h2{font-size:17px}small,
 #live{color:#136650;font-weight:600}#live:before{content:"";display:inline-block;background:currentColor;border-radius:50%;width:8px;height:8px;margin-right:8px}
 #live.off,.warn{color:#a03925}header{margin-bottom:22px}.box{background:white;border:1px solid #dbe2e6;border-radius:12px;overflow:hidden}
 select,button{background:#fff;border:1px solid #c5d1d6;color:#173947;max-width:100%;border-radius:7px;font:inherit;padding:7px 12px}
-button,select{cursor:pointer}button:hover{background:#f0f5f5}#summary{padding:18px 20px;margin:12px 0 24px}
+button,select{cursor:pointer}button:hover{background:#f0f5f5}button:disabled{cursor:default;opacity:.5}#summary{padding:18px 20px;margin:12px 0 24px}
+#actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}#actions[hidden]{display:none}#action-result:not(:empty){margin-top:8px}#cancel{color:#a03925}
 #status{font-weight:600;font-size:16px}#stats{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:16px;margin:18px 0}
 strong{display:block;font-size:21px}progress{display:block;width:100%;height:9px;accent-color:#16755e;margin-bottom:12px}
 progress[hidden]{display:none}#info,#name,td:nth-child(2){overflow-wrap:anywhere}.bar{padding:14px 18px}.scroll{overflow:auto;max-height:58vh}
@@ -28,6 +29,9 @@ td small{display:block;font-weight:400}#empty{text-align:center;padding:38px 14p
 <div id="stats"></div>
 <progress id="progress" aria-label="Листы" hidden></progress>
 <div class="muted" id="info"></div>
+<div id="actions" hidden><button id="pause" type="button">Пауза</button><button id="resume" type="button">Возобновить</button>
+<button id="cancel" type="button">Отменить текущий запуск</button></div>
+<p id="action-result" role="status"></p>
 </section>
 <section class="box">
 <div class="bar"><h2>Журнал событий</h2><div class="row">
@@ -59,7 +63,37 @@ function quotaReset(reset,now){
  parts.push(minutes%60+' мин');
  return 'Сброс через '+parts.join(' ');
 }
-let frozen=false,waiting=false,previous='',last='',snapshot;
+let frozen=false,waiting=false,controlling=false,previous='',last='',snapshot;
+const actions=['pause','resume','cancel'];
+function selectedQueue(){
+ const owner=picker.value||(snapshot&&snapshot.scope);
+ return owner&&snapshot.queues.find(q=>q.owner===owner);
+}
+function controls(){
+ const q=selectedQueue();
+ $('actions').hidden=!q||q.done===q.count;
+ actions.forEach(action=>{$(action).disabled=!q||!q['can_'+action]||controlling||frozen});
+}
+function actionMessage(message,error){
+ $('action-result').textContent=message;
+ $('action-result').className=error?'warn':'';
+}
+async function controlQueue(action){
+ const q=selectedQueue();
+ if(!q||!q['can_'+action]||controlling||frozen)return;
+ if(action==='cancel'&&!window.confirm('Отменить на сайте запуск №'+q.current_run+'? Остальные объекты останутся в очереди на паузе.'))return;
+ controlling=true;
+ controls();
+ actionMessage('',false);
+ try{
+  const r=await fetch('control',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({owner:q.owner,action,recognition_id:action==='cancel'?q.current_run:null})});
+  const data=await r.json();
+  actionMessage(data.message,!r.ok);
+ }catch(err){actionMessage('Не удалось получить ответ монитора. Проверьте состояние очереди.',true)}
+ finally{controlling=false;controls();refresh()}
+}
+actions.forEach(action=>{$(action).onclick=()=>controlQueue(action)});
 function show(data){
  const queues=data.queues,signature=JSON.stringify(queues.map(q=>[label(q),q.status]));
  if(previous!==signature){
@@ -95,9 +129,11 @@ function show(data){
   if(q.quota_reset_at>now)notes.push('До обновления квоты '+duration(q.quota_reset_at-now));
   else if(q.retry>now&&!q.hold)notes.push((q.quota_waiting?'Проверка квоты через ':'Проверка через ')+duration(q.retry-now));
   if(q.batch)notes.push('Пачка '+q.batch);
+  if(q.login_required)notes.push('Для входа на машине монитора выполните agy login --no-browser');
   notes.push('Очередь '+q.owner);
   $('info').textContent=notes.join('  ·  ');
  }
+ controls();
  const kinds={errors:['error','retry','retry_empty','fallback','recover','resubmit','quota_exhausted','quota_unavailable',
    'wait_dns','wait_cli','wait_site','network_retry','wait_prompt','prompt_retry','split_timeout',
    'split_details','split_media','limit_details'],
@@ -136,9 +172,9 @@ async function refresh(){
  finally{waiting=false;if(id!==picker.value)refresh()}
 }
 $('filter').onchange=()=>{if(snapshot)show(snapshot)};
-picker.onchange=refresh;
+picker.onchange=()=>{actionMessage('',false);controls();refresh()};
 $('freeze').onclick=()=>{
- frozen=!frozen;picker.disabled=frozen;
+ frozen=!frozen;picker.disabled=frozen;controls();
  $('freeze').textContent=frozen?'Продолжить просмотр':'Приостановить просмотр';
  if(frozen)$('live').textContent='Просмотр приостановлен';else refresh();
 };
