@@ -473,10 +473,15 @@ def batch(owner, task, quota, model, effort):
                enhanced=int(page.get("allow_image_processing") is True))
         try:
             results = ocr.recognize(agent, page, report)
-        except (ocr.EmptyResponse, ocr.MediaLimit) as exc:
-            if isinstance(exc, ocr.MediaLimit) and len(positions) <= 1:
+        except (ocr.EmptyResponse, ocr.MediaLimit, ocr.PromptTimeout) as exc:
+            if isinstance(exc, (ocr.MediaLimit, ocr.PromptTimeout)) and len(positions) <= 1:
                 raise
-            report("split_media" if isinstance(exc, ocr.MediaLimit) else "retry_empty")
+            if cancelled():
+                raise RuntimeError("Отмена запрошена")
+            if isinstance(exc, ocr.PromptTimeout):
+                report("split_timeout", first=positions[0], last=positions[-1])
+            else:
+                report("split_media" if isinstance(exc, ocr.MediaLimit) else "retry_empty")
             receipt = call(target, "retry_empty", batch_id=batch_id, usage_snapshot=agent.snapshot({}))
             if not receipt["can_retry"]:
                 raise ValueError("Пустой ответ на один лист")
@@ -546,7 +551,8 @@ def network_wait(owner, stage, attempt, ticket=None):
             remaining = retry_at - time.time()
             if remaining <= 0:
                 state.pop("next_check_at", None)
-                record(owner, "network_retry", item["target"], item.get("batch_id"), attempt=attempt)
+                record(owner, "prompt_retry" if stage == "wait_prompt" else "network_retry",
+                       item["target"], item.get("batch_id"), attempt=attempt)
                 return
         time.sleep(min(2, remaining))
     raise WaitStopped

@@ -31,6 +31,19 @@ def agent():
 
 
 class AgentTests(unittest.TestCase):
+    def test_prompt_deadline_stops_stream_and_discards_partial_output(self):
+        worker = object.__new__(ocr.Agent)
+        worker.process = Mock()
+        worker.messages = ocr.queue.Queue()
+        worker.messages.put({"id": 1, "result": {"stopReason": "end_turn"}})
+        worker.serial = 0
+        worker.chunks = ["["]
+        with self.assertRaisesRegex(ocr.PromptTimeout, "^wait_prompt$"):
+            worker.request("session/prompt", {}, timeout=0)
+        worker.process.terminate.assert_called_once()
+        with self.assertRaises(TimeoutError):
+            worker.request("session/new", {}, timeout=0)
+
     def test_busy_empty_workspace_does_not_interrupt_review(self):
         with TemporaryDirectory() as folder, patch.object(ocr.tempfile, "TemporaryDirectory") as factory, \
                 patch.object(ocr.time, "sleep"), patch.object(Path, "rmdir") as remove:
@@ -573,6 +586,26 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(bodies[1]["batch_id"], "a"*32)
         self.assertEqual(bodies[3]["batch_id"], "b"*32)
         self.assertIn("split_media", [e["kind"] for e in ocr_monitor.events(OWNER)])
+
+    def test_prompt_timeout_splits_batch_then_retries_single_sheet_in_same_run(self):
+        self.enqueue("/recognize-inventory 11 recognition_id=51")
+        smaller = dict(page(), recognition_id=51, batch_id="b"*32,
+                       images=page()["images"][:1], target_image_ids=[30], context_image_id=None)
+        self.request.side_effect = [dict(page(), recognition_id=51),
+                                    dict(recognition_id=51, can_retry=True, next_limit=1),
+                                    smaller, smaller, dict(complete=True, recognition_id=51)]
+        self.fake_clock()
+        with patch.object(ocr, "recognize", side_effect=[ocr.PromptTimeout(), ocr.PromptTimeout(),
+                                                        [dict(image_id=30, empty=True, text="[]")]]):
+            runner.drive(OWNER)
+        bodies = [c.args[0] for c in self.request.call_args_list]
+        self.assertEqual([b["action"] for b in bodies], ["exchange", "retry_empty", "exchange", "exchange", "submit"])
+        self.assertEqual({b["recognition_id"] for b in bodies}, {51})
+        self.assertEqual(bodies[1]["batch_id"], "a"*32)
+        self.assertEqual(bodies[-1]["batch_id"], "b"*32)
+        events = [e["kind"] for e in reversed(ocr_monitor.events(OWNER))]
+        self.assertEqual([e for e in events if e in ("split_timeout", "wait_prompt", "prompt_retry")],
+                         ["split_timeout", "wait_prompt", "prompt_retry"])
 
     def test_site_retry_exact_submit_and_reset_after_recovery(self):
         self.enqueue("/recognize-inventory 11")

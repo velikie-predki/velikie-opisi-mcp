@@ -73,6 +73,13 @@ class NetworkFailure(RuntimeError):
     """Only a safe category, never the provider's diagnostic or request."""
 
 
+class PromptTimeout(NetworkFailure):
+    """The model did not finish the turn before the local deadline."""
+
+    def __init__(self):
+        super().__init__("wait_prompt")
+
+
 def network_issue(message):
     if re.search(r"\blookup .+?(?:i/o timeout|no such host|temporary failure in name resolution|server misbehaving)"
                  r"|getaddrinfo failed|temporary failure in name resolution", message, re.I):
@@ -150,10 +157,15 @@ class Agent:
                 next_check = time.monotonic() + 1
             try:
                 remaining = max(0, deadline - time.monotonic())
+                if not remaining:
+                    raise queue.Empty
                 msg = self.messages.get(timeout=min(1, remaining) if check else remaining)
             except queue.Empty:
                 if check and time.monotonic() < deadline:
                     continue
+                if method == "session/prompt":
+                    self.process.terminate()
+                    raise PromptTimeout() from None
                 raise TimeoutError(f"Antigravity CLI: {method} timeout") from None
             if msg is None:
                 raise RuntimeError("Antigravity CLI closed ACP during " + method)
