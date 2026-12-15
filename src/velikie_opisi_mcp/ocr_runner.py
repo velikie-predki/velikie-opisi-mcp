@@ -18,6 +18,7 @@ from .ocr_events import record, reason, quota_levels, run_for_batch, target_name
 from .ocr_monitor import MonitorStartError, launch as launch_monitor
 
 DEFAULT_MODEL = "gemini-4-carbon"
+NETWORK_DELAYS = (30, 60, 120, 300, 600)
 
 
 def monitor_link(conversation):
@@ -277,7 +278,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
 
 def call(target, action, **params):
     from .server import _inventory_recognition
-    return asyncio.run(asyncio.wait_for(_inventory_recognition(action=action, **target, **params), timeout=180))
+    return asyncio.run(_inventory_recognition(action=action, **target, **params))
 
 
 def checkpoint(owner, ticket, batch_id, results, usage):
@@ -300,8 +301,8 @@ def checkpoint(owner, ticket, batch_id, results, usage):
 
 def submit(target, path, usage):
     from .server import inventory_recognition_submit
-    return asyncio.run(asyncio.wait_for(inventory_recognition_submit(
-        **target, batch_id=path.parent.name, results_file=str(path), usage_snapshot=usage), timeout=180))
+    return asyncio.run(inventory_recognition_submit(
+        **target, batch_id=path.parent.name, results_file=str(path), usage_snapshot=usage))
 
 
 def review(task, model, effort):
@@ -428,7 +429,36 @@ def accept(owner, ticket, receipt):
     queue.remove_acknowledged_results(path)
 
 
+class WaitStopped(Exception):
+    pass
+
+
+def network_wait(owner, stage, attempt, ticket=None):
+    """Keep the pending request intact, without holding a queue lock while asleep."""
+    delay = NETWORK_DELAYS[min(attempt, len(NETWORK_DELAYS)) - 1]
+    retry_at = time.time() + delay
+    while True:
+        with queue.session(owner) as state:
+            item = queue.job(state)
+            if not item or state["hold"] or state.get("cancelling") or (state["active"] or {}).get("ticket") != ticket:
+                state.pop("next_check_at", None)
+                break
+            if state.get("next_check_at") != retry_at:
+                state["next_check_at"] = retry_at
+                record(owner, stage, item["target"], item.get("batch_id"), attempt=attempt,
+                       retry_at=retry_at, seconds=delay)
+            remaining = retry_at - time.time()
+            if remaining <= 0:
+                state.pop("next_check_at", None)
+                record(owner, "network_retry", item["target"], item.get("batch_id"), attempt=attempt)
+                return
+        time.sleep(min(2, remaining))
+    raise WaitStopped
+
+
 def drive(owner, once=False):
+    from . import server
+    quota_failures = model_failures = 0
     while True:
         with queue.session(owner) as state:
             if state["hold"] or not queue.job(state):
@@ -444,7 +474,16 @@ def drive(owner, once=False):
             time.sleep(min(5, delay))
             continue
         record(owner, "quota")
-        quota = ocr.quotas()
+        try:
+            quota = ocr.quotas()
+        except ocr.NetworkFailure as exc:
+            quota_failures += 1
+            try:
+                network_wait(owner, str(exc), quota_failures)
+            except WaitStopped:
+                return
+            continue
+        quota_failures = 0
         with queue.session(owner) as state:
             task = queue.claim(state, time.time(), quota)
             if task["state"] == "waiting":
@@ -455,10 +494,27 @@ def drive(owner, once=False):
             state["active"]["controller"] = True
             model = state.get("model", DEFAULT_MODEL) if task["target"].get("jid") else DEFAULT_MODEL
             effort = state.get("effort")
+        callback = server.recognition_wait.set(lambda n: network_wait(owner, "wait_site", n, task["ticket"]))
         try:
-            receipt = batch(owner, task, quota, model, effort)
+            try:
+                receipt = batch(owner, task, quota, model, effort)
+            finally:
+                server.recognition_wait.reset(callback)
             accept(owner, task["ticket"], receipt)
+            model_failures = 0
             if once:
+                return
+        except (WaitStopped, ocr.NetworkFailure) as exc:
+            with queue.session(owner) as state:
+                if state.get("cancelling") or (state["active"] or {}).get("ticket") != task["ticket"]:
+                    return
+                queue.finish(state, task["ticket"], "recover", time.time())
+                if isinstance(exc, WaitStopped) or state["hold"]:
+                    return
+            model_failures += 1
+            try:
+                network_wait(owner, str(exc), model_failures)
+            except WaitStopped:
                 return
         except Exception as exc:
             detail = str(exc)[:500] or type(exc).__name__

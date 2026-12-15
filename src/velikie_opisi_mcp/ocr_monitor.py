@@ -40,6 +40,8 @@ def read(path, sql, params=()):
 
 def describe(stage, data):
     parts = []
+    if "attempt" in data:
+        parts.append(f"Повтор № {data['attempt']}")
     if "first" in data:
         pages = str(data["first"])
         if data["first"] != data["last"]:
@@ -57,11 +59,13 @@ def describe(stage, data):
                        ("output_tokens", "Выход"), ("short", "5 ч"), ("weekly", "Неделя"), ("seconds", "Время")):
         if key in data and (key != "rejected" or data[key]):
             unit = "%" if key in ("short", "weekly") else " с" if key == "seconds" else ""
+            if key == "seconds" and "attempt" in data:
+                label = "Пауза"
             parts.append(f"{label} {data[key]}{unit}")
     if data.get("retry_at"):
         parts.append("Проверка " + datetime.fromtimestamp(data["retry_at"]).strftime("%d.%m %H:%M:%S"))
     if data.get("issue"):
-        parts.append(REASONS[data["issue"]])
+        parts.append(REASONS.get(data["issue"], REASONS["other"]))
     return " · ".join(parts)
 
 
@@ -114,6 +118,8 @@ def describe_queue(owner, state, last):
         status = STAGES.get(stage, "В очереди")
     else:
         status = "Пачка открыта" if active else "В очереди"
+    if retry and not hold and data.get("attempt"):
+        status += f" № {data['attempt']}"
     levels = state.get("samples", {})
     def remaining(key):
         value = levels.get(key, {}).get("remaining")

@@ -7,6 +7,7 @@ from asyncio import sleep, to_thread
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from html.parser import HTMLParser
 from inspect import signature
 from itertools import chain, repeat
@@ -361,6 +362,8 @@ class RecognitionSheetResult(BaseModel):
 MAX_RECOGNITION_TARGETS = 50
 MAX_RECOGNITION_REQUEST_BYTES = 2_097_152  # vp_api.php inventory_recognition body limit
 RECOGNITION_RETRY_DELAYS = (1, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800)
+# The queue worker supplies an interruptible wait. Standalone MCP calls keep their own policy.
+recognition_wait = ContextVar("recognition_wait", default=None)
 MAX_INLINE_RECOGNITION_IMAGE_BYTES = 4 * 1024 * 1024  # conservative base64 budget for local transport
 RecognitionImageDelivery = Literal["inline", "auto", "files"]
 
@@ -449,10 +452,13 @@ async def _inventory_recognition(inventory_id: int, action: str, *, dtype: int =
         request["recognition_id"] = recognition_id
     if sheet_ids is not None:
         request["sheet_ids"] = sheet_ids
-    for delay in chain(RECOGNITION_RETRY_DELAYS, repeat(RECOGNITION_RETRY_DELAYS[-1])):
+    for attempt, delay in enumerate(chain(RECOGNITION_RETRY_DELAYS, repeat(RECOGNITION_RETRY_DELAYS[-1])), 1):
         try:
             response = await to_thread(api().inventory_recognition, request)
         except ConnectionFailed:
+            if wait := recognition_wait.get():
+                await to_thread(wait, attempt)
+                continue
             logging.getLogger(__name__).warning(
                 "VO recognition %s for object %d: connection failed, next attempt in %d seconds", action, inventory_id, delay)
         except ApiError as error:

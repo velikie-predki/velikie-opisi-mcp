@@ -31,6 +31,56 @@ def agent():
 
 
 class AgentTests(unittest.TestCase):
+    def test_dns_requires_only_lookup_errors_in_current_turn(self):
+        with TemporaryDirectory() as folder:
+            worker = object.__new__(ocr.Agent)
+            worker.logs = Path(folder)
+            worker.id = OWNER
+            worker.chunks = []
+            worker.turns = 0
+            def request(*args, **kwargs):
+                worker.chunks.append("request failed")
+                return {"stopReason": "end_turn"}
+            worker.request = request
+            prompt = dict(type="USER_INPUT")
+            error = dict(type="ERROR_MESSAGE", error="dial tcp: lookup example.invalid: i/o timeout")
+            log = worker.logs / "transcript_full.jsonl"
+            log.write_text("\n".join(map(json.dumps, [prompt] + [error]*8)), encoding="utf-8")
+            with self.assertRaisesRegex(ocr.NetworkFailure, "^wait_dns$"):
+                worker.ask([])
+            worker.turns = 2
+            self.assertIsNone(worker.completed_retry(""))
+            with log.open("a", encoding="utf-8") as out:
+                out.write("\n" + "\n".join(map(json.dumps, [prompt, error, dict(error, error="other")])))
+            self.assertIsNone(worker.completed_retry(""))
+
+    def test_invalid_parameters_only_before_streaming(self):
+        worker = object.__new__(ocr.Agent)
+        worker.serial = 0
+        worker.messages = Mock()
+        worker._send = Mock()
+        for chunks, code, expected in [([], -32602, ocr.InvalidPrompt), (["partial"], -32602, RuntimeError),
+                                       ([], -32603, RuntimeError)]:
+            worker.chunks = chunks
+            worker.messages.get.return_value = dict(id=worker.serial + 1, error=dict(code=code, message="private"))
+            with self.assertRaises(expected) as caught:
+                worker.request("session/prompt", {})
+            self.assertIs(type(caught.exception), expected)
+            self.assertNotIn("private", str(caught.exception))
+
+    def test_only_rejected_multi_sheet_details_can_split(self):
+        batch = dict(page(), images=self.scans(), allow_image_processing=True)
+        worker = agent()
+        crops = '{"crops":[[30,0,0,10,10]]}'
+        worker.ask.side_effect = [ocr.InvalidPrompt(), crops, ocr.InvalidPrompt(), crops, ocr.InvalidPrompt()]
+        with self.assertRaises(ocr.InvalidPrompt):
+            ocr.recognize(worker, batch)
+        with self.assertRaises(ocr.EmptyResponse):
+            ocr.recognize(worker, batch)
+        with self.assertRaises(ocr.InvalidPrompt):
+            ocr.recognize(worker, dict(batch, target_image_ids=[30], images=batch["images"][:1], context_image_id=None))
+        self.assertEqual(worker.ask.call_count, 5)
+
     def test_only_completed_retry_from_current_turn_can_replace_broken_stream(self):
         with TemporaryDirectory() as folder:
             worker = object.__new__(ocr.Agent)
@@ -412,6 +462,74 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(call.args[0]["sheet_ids"], [30, 31])
             self.assertEqual(call.args[0]["jid"], 13)
         self.assertFalse(list(self.directory.rglob("results.json")))
+
+    def fake_clock(self, on_sleep=None):
+        clock = [runner.time.time()]
+        def advance(seconds):
+            clock[0] += seconds
+            if on_sleep:
+                on_sleep()
+        self.enterContext(patch.object(runner.time, "sleep", side_effect=advance))
+        self.enterContext(patch.object(runner.time, "time", side_effect=lambda: clock[0]))
+        return clock
+
+    def test_dns_backoff_same_run_until_success(self):
+        self.enqueue("/recognize-inventory 11 recognition_id=51")
+        self.request.side_effect = [dict(page(), recognition_id=51)] * 7 + [dict(complete=True, recognition_id=51)]
+        clock = self.fake_clock()
+        start = clock[0]
+        failures = [ocr.NetworkFailure("wait_dns")] * 6
+        with patch.object(ocr, "recognize", side_effect=failures + [ocr.recognize(agent(), page())]):
+            runner.drive(OWNER)
+        self.assertEqual(clock[0] - start, 1710)
+        self.assertEqual([c.args[0]["action"] for c in self.request.call_args_list], ["exchange"] * 7 + ["submit"])
+        self.assertEqual({c.args[0]["recognition_id"] for c in self.request.call_args_list}, {51})
+        waits = [e for e in reversed(ocr_monitor.events(OWNER)) if e["kind"] == "wait_dns"]
+        self.assertEqual(len(waits), 6)
+        for i, delay in enumerate((30, 60, 120, 300, 600, 600)):
+            self.assertIn(f"№ {i+1}", waits[i]["detail"])
+            self.assertIn(f"{delay} с", waits[i]["detail"])
+
+    def test_site_retry_exact_submit_and_reset_after_recovery(self):
+        self.enqueue("/recognize-inventory 11")
+        failed = server.ConnectionFailed("private")
+        self.request.side_effect = [failed, page(), failed, failed, dict(complete=True)]
+        clock = self.fake_clock()
+        start = clock[0]
+        runner.drive(OWNER)
+        self.assertEqual(clock[0] - start, 120)
+        self.assertEqual(len(self.workers), 1)
+        self.assertEqual(self.request.call_args_list[2:], [self.request.call_args_list[2]]*3)
+        self.assertNotIn("private", str(ocr_monitor.events(OWNER)))
+
+    def test_pause_while_offline_retains_submit(self):
+        self.enqueue("/recognize-inventory 11")
+        self.request.side_effect = [page(), server.ConnectionFailed("private"), dict(complete=True)]
+        def pause():
+            with queue.session(OWNER) as state:
+                state["hold"] = "paused_by_user"
+        self.fake_clock(pause)
+        runner.drive(OWNER)
+        with queue.session(OWNER) as state:
+            self.assertEqual(state["hold"], "paused_by_user")
+            self.assertIsNone(state["active"])
+            self.assertNotIn("next_check_at", state)
+            self.assertIsNotNone(queue.checkpoint(queue.job(state)))
+            state["hold"] = None
+        runner.drive(OWNER)
+        self.assertEqual(len(self.workers), 1)
+        self.assertEqual(self.request.call_args_list[-1], self.request.call_args_list[-2])
+
+    def test_quota_connection_recovers_before_first_batch(self):
+        self.enqueue("/recognize-inventory 11")
+        self.request.side_effect = [page(), dict(complete=True)]
+        clock = self.fake_clock()
+        start = clock[0]
+        quota = ocr.quotas()
+        ocr.quotas.side_effect = [ocr.NetworkFailure("wait_cli"), quota, quota]
+        runner.drive(OWNER)
+        self.assertEqual(clock[0] - start, 30)
+        self.assertEqual(len(self.workers), 1)
 
     def test_lost_receipt_uses_checkpoint(self):
         self.enqueue("/recognize-inventory 11")

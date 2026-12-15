@@ -44,9 +44,30 @@ def environment():
         ("VO_", "GEMINI_", "GOOGLE_", "ANTHROPIC_", "OPENAI_", "AZURE_OPENAI_"))}
 
 
+class NetworkFailure(RuntimeError):
+    """Only a safe category, never the provider's diagnostic or request."""
+
+
+def network_issue(message):
+    if re.search(r"\blookup .+?(?:i/o timeout|no such host|temporary failure in name resolution|server misbehaving)"
+                 r"|getaddrinfo failed|temporary failure in name resolution", message, re.I):
+        return "wait_dns"
+    if re.search(r"\b(?:dial tcp|i/o timeout|connection (?:reset by peer|refused|timed out)|network is unreachable"
+                 r"|TLS handshake timeout|no route to host|timeout awaiting response headers|context deadline exceeded"
+                 r"|unexpected EOF|(?:HTTP|status(?: code)?)[: =]+(?:408|502|503|504))\b", message, re.I):
+        return "wait_cli"
+    return None
+
+
 def quotas():
-    result = subprocess.run([cli(), "usage", "--json"], env=environment(), capture_output=True, timeout=45)
+    try:
+        result = subprocess.run([cli(), "usage", "--json"], env=environment(), capture_output=True, timeout=45)
+    except subprocess.TimeoutExpired:
+        raise NetworkFailure("wait_cli") from None
     if result.returncode:
+        issue = network_issue((result.stderr + result.stdout).decode("utf-8", "replace"))
+        if issue:
+            raise NetworkFailure(issue)
         raise RuntimeError("Недоступна подписка Antigravity CLI. Проверьте вход командой agy usage.")
     readings = {}
     for line in json.loads(result.stdout)["response"].splitlines():
@@ -61,6 +82,10 @@ def quotas():
 
 class EmptyResponse(RuntimeError):
     pass
+
+
+class InvalidPrompt(RuntimeError):
+    """ACP rejected the parameters before streaming an answer."""
 
 
 class Agent:
@@ -115,6 +140,10 @@ class Agent:
                     if QUOTA_ERROR.search(detail):
                         reset = re.search(r"resets? in\s+(?:\d+\s*[hms]\s*){1,3}", detail, re.I)
                         raise RuntimeError("quota exhausted " + (reset[0] if reset else ""))
+                    if method == "session/prompt" and error.get("code") == -32602 and not self.chunks:
+                        raise InvalidPrompt("Antigravity CLI: session/prompt (-32602)")
+                    if method == "session/prompt" and (issue := network_issue(detail)):
+                        raise NetworkFailure(issue)
                     raise RuntimeError(f"Antigravity CLI: {method} ({error.get('code')})")
                 return msg["result"]
             if "id" in msg and "method" in msg:
@@ -172,11 +201,11 @@ class Agent:
         if reply.get("stopReason") != "end_turn":
             raise RuntimeError("Незавершённый ответ CLI: " + str(reply.get("stopReason")))
         answer = "".join(self.chunks).strip()
-        if not answer:
-            raise EmptyResponse("Пустой ответ")
         try:
+            if not answer:
+                raise EmptyResponse("Пустой ответ")
             decode(answer)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, EmptyResponse):
             # ACP can stream a partial attempt and the CLI's successful retry as one message.
             # Never salvage rows from a broken attempt or guess a boundary inside JSON.
             for _ in range(6):
@@ -187,21 +216,30 @@ class Agent:
             raise
         return answer
 
-    def completed_retry(self, stream):
+    def current_steps(self):
         turn = 0
-        responses = []
+        steps = []
         try:
             with (self.logs / "transcript_full.jsonl").open(encoding="utf-8") as log:
                 for line in log:
                     step = json.loads(line)
                     if step.get("type") == "USER_INPUT":
                         turn += 1
-                        responses.clear()
-                    elif step.get("type") == "PLANNER_RESPONSE" and step.get("source") == "MODEL":
-                        responses.append(step)
+                        steps.clear()
+                    elif step.get("type") in ("ERROR_MESSAGE", "PLANNER_RESPONSE"):
+                        steps.append(step)
         except (OSError, ValueError):
-            return None
-        if turn != self.turns or len(responses) < 2 or any(r.get("status") != "ERROR" for r in responses[:-1]):
+            return []
+        return steps if turn == self.turns else []
+
+    def completed_retry(self, stream):
+        steps = self.current_steps()
+        if steps and all(s["type"] == "ERROR_MESSAGE" for s in steps):
+            issues = [network_issue(str(s.get("error"))) for s in steps]
+            if all(issues):
+                raise NetworkFailure(issues[-1])
+        responses = [s for s in steps if s["type"] == "PLANNER_RESPONSE" and s.get("source") == "MODEL"]
+        if len(responses) < 2 or any(r.get("status") != "ERROR" for r in responses[:-1]):
             return None
         last = responses[-1]
         if last.get("status") != "DONE" or last.get("error") or not isinstance(last.get("content"), str):
@@ -296,7 +334,16 @@ def recognize(agent, batch, report=None):
         parts = [text("Обработка завершена. Повтор недоступен. Учитывай все исходные листы. Верни итоговый JSON-массив.")]
         for sheet, rect, data in details:
             parts.extend([text(f"Фрагмент fdiid={sheet}, x,y,w,h={rect}"), image(data)])
-        rows = decode(agent.ask(parts))
+        try:
+            rows = decode(agent.ask(parts))
+        except InvalidPrompt:
+            # The CLI rejected the detail payload. Split via the normal server receipt,
+            # never request another round of crops or drop a subset of the images.
+            if not details or len(targets) <= 1:
+                raise
+            if report:
+                report("split_details", fragments=len(details))
+            raise EmptyResponse("CLI отклонил запрос с фрагментами") from None
     groups = {i: [] for i in targets}
     blanks = set()
     for row in validate_rows(rows):
