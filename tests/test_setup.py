@@ -21,7 +21,9 @@ class SetupTests(unittest.TestCase):
 
     def test_fresh_profiles_and_repeat_install(self):
         edits = configuration(self.home, self.python, CLIENTS, self.url)
-        self.assertEqual(len(edits), 21)
+        metric_guides = [p for p in edits if p.name == "metric-books.md"]
+        self.assertEqual(len(metric_guides), len(CLIENTS))
+        self.assertEqual(len(edits) - len(metric_guides), 21)
         self.assertEqual(list(self.home.iterdir()), [])
         ag = self.home / ".gemini" / "config"
         self.assertEqual(SERVER, "velikie-opisi-public")
