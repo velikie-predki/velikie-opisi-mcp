@@ -37,6 +37,18 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(data["queues"][0]["hold"])
         self.assertNotIn("untrusted", json.dumps(data))
 
+    def test_quota_summary_uses_each_windows_reset(self):
+        with queue.session(OWNER) as state:
+            queue.enqueue(state, queue.targets("/recognize-inventory 30"))
+            state["samples"] = {
+                "gemini-5h": {"remaining": 0.35, "reset": 1_800_001_800},
+                "gemini-weekly": {"remaining": 0.6, "reset": 1_800_440_400},
+            }
+        row = monitor.snapshot()["queues"][0]
+        self.assertEqual((row["short"], row["short_reset_at"]), (35, 1_800_001_800))
+        self.assertEqual((row["weekly"], row["weekly_reset_at"]), (60, 1_800_440_400))
+        self.assertIsNone(row["quota_reset_at"])
+
     def test_events_are_scoped_and_do_not_include_arbitrary_text(self):
         other = OWNER[::-1]
         target = {"inventory_id": 30, "dtype": 1, "recognition_id": 42, "unknown": "private content"}

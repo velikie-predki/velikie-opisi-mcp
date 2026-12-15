@@ -11,7 +11,7 @@ h1,h2,p{margin:0}h1{font-size:26px;letter-spacing:-.7px}h2{font-size:17px}small,
 #live.off,.warn{color:#a03925}header{margin-bottom:22px}.box{background:white;border:1px solid #dbe2e6;border-radius:12px;overflow:hidden}
 select,button{background:#fff;border:1px solid #c5d1d6;color:#173947;max-width:100%;border-radius:7px;font:inherit;padding:7px 12px}
 button,select{cursor:pointer}button:hover{background:#f0f5f5}#summary{padding:18px 20px;margin:12px 0 24px}
-#status{font-weight:600;font-size:16px}#stats{display:grid;grid-template-columns:repeat(5,1fr);gap:16px;margin:18px 0}
+#status{font-weight:600;font-size:16px}#stats{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:16px;margin:18px 0}
 strong{display:block;font-size:21px}progress{display:block;width:100%;height:9px;accent-color:#16755e;margin-bottom:12px}
 progress[hidden]{display:none}#info,#name,td:nth-child(2){overflow-wrap:anywhere}.bar{padding:14px 18px}.scroll{overflow:auto;max-height:58vh}
 table{width:100%;border-collapse:separate;border-spacing:0;text-align:left;font-size:14px}th{position:sticky;top:0;background:#edf2f4;color:#445d6b;font-size:13px}
@@ -47,6 +47,18 @@ const pct=n=>n==null?'—':num(n)+'%';
 function node(tag,txt){const el=document.createElement(tag);el.textContent=txt;return el}
 function label(q){return (q.name||'Очередь')+(q.run?' · запуск №'+q.run:'')+' · '+q.owner.slice(0,8)}
 function duration(t){return (t>=3600?Math.floor(t/3600)+' ч ':'')+Math.floor(t%3600/60)+' мин '+(t%60)+' с'}
+function quotaReset(reset,now){
+ if(!Number.isFinite(reset)||reset<=0)return 'Время сброса недоступно';
+ if(reset<=now)return 'Ожидаем нового замера';
+ const minutes=Math.floor((reset-now)/60);
+ if(!minutes)return 'Сброс менее чем через минуту';
+ const days=Math.floor(minutes/1440),hours=Math.floor(minutes%1440/60);
+ const parts=[];
+ if(days)parts.push(days+' д');
+ if(days||hours)parts.push(hours+' ч');
+ parts.push(minutes%60+' мин');
+ return 'Сброс через '+parts.join(' ');
+}
 let frozen=false,waiting=false,previous='',last='',snapshot;
 function show(data){
  const queues=data.queues,signature=JSON.stringify(queues.map(q=>[label(q),q.status]));
@@ -68,10 +80,16 @@ function show(data){
  $('info').textContent='Запустите распознавание в Antigravity. Монитор подключится автоматически.';
  if(q){
   const values=[['Готово объектов',q.done+' / '+q.count],['Принято листов',num(q.recognized)+' / '+num(q.total)],
-    ['Строк',num(q.rows)],['Токены · вход / выход',num(q.incoming)+' / '+num(q.outgoing)],['Квота · 5 ч / неделя',pct(q.short)+' / '+pct(q.weekly)]];
+    ['Строк',num(q.rows)],['Токены · вход / выход',num(q.incoming)+' / '+num(q.outgoing)]];
   for(const [k,v] of values){const card=node('div','');card.append(node('small',k),node('strong',v));$('stats').append(card)}
+  const now=Math.floor(Date.now()/1000);
+  for(const [name,value,reset] of [['Квота · 5 часов',q.short,q.short_reset_at],['Квота · неделя',q.weekly,q.weekly_reset_at]]){
+    const card=node('div','');
+    card.append(node('small',name),node('strong',pct(value)),node('small',quotaReset(reset,now)));
+    $('stats').append(card);
+  }
   if(q.total&&q.recognized!=null){$('progress').hidden=false;$('progress').max=q.total;$('progress').value=q.recognized}
-  const now=Math.floor(Date.now()/1000), notes=[];
+  const notes=[];
   if(!picker.value)notes.push('Сводка по первой очереди списка');
   if(q.started)notes.push('Пачка открыта '+duration(Math.max(0,now-q.started)));
   if(q.quota_reset_at>now)notes.push('До обновления квоты '+duration(q.quota_reset_at-now));

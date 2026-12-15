@@ -124,9 +124,13 @@ def describe_queue(owner, state, last):
     if retry and not hold and data.get("attempt"):
         status += f" № {data['attempt']}"
     levels = state.get("samples", {})
-    def remaining(key):
-        value = levels.get(key, {}).get("remaining")
+    short = levels.get("gemini-5h", {})
+    weekly = levels.get("gemini-weekly", {})
+
+    def remaining(sample):
+        value = sample.get("remaining")
         return round(value * 100, 2) if isinstance(value, (int, float)) else None
+
     return dict(owner=owner, name=monitor_name(target_name(target), state.get("monitor_labels", {})),
                 run=target.get("recognition_id") or
                 data.get("recognition_id") or receipt.get("recognition_id"), status=status, hold=bool(hold),
@@ -136,7 +140,8 @@ def describe_queue(owner, state, last):
                 count=len(jobs), done=sum(bool(j["done"]) for j in jobs),
                 recognized=progress.get("recognized"), total=progress.get("total"), rows=receipt.get("result_rows"),
                 incoming=usage.get("input_tokens"), outgoing=usage.get("output_tokens"),
-                short=remaining("gemini-5h"), weekly=remaining("gemini-weekly"))
+                short=remaining(short), short_reset_at=short.get("reset"),
+                weekly=remaining(weekly), weekly_reset_at=weekly.get("reset"))
 
 
 def snapshot(owner="", *, scoped=False, after=0):
