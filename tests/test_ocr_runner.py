@@ -105,8 +105,28 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("переносы строк в блоках", sent)
         self.assertIn("Общую надпись повтори", sent)
         self.assertIn("поперёк листа", sent)
+        self.assertIn("и. д. псаломщика", sent)
+        self.assertIn("«младенческ.»", sent)
         for term in ("1об.-2", "пореформенная", "дополнительно", "именительном падеже", "«крестьянина»"):
             self.assertIn(term, sent)
+
+    def test_metric_abbreviations(self):
+        for source, expected in [
+            ("и И. д. Псаломщика Алексей Маркин", "и и. д. псаломщика Алексей Маркин"),
+            ("и. д. псаломщик Алексей Маркин", "и. д. псаломщика Алексей Маркин"),
+            ("с И. об. псаломщиком А. Маркиным", "с и. об. псаломщика А. Маркиным"),
+            ("И. Д. Маркин", "И. Д. Маркин"), ("псаломщик А. Маркин", "псаломщик А. Маркин"),
+            ("младенческ", "младенческ."), ("младенч.", "младенч."), ("от слаб", "от слаб."),
+            ("младенческой", "младенческой"), ("был слаб", "был слаб"),
+        ]:
+            self.assertEqual(ocr._metric_abbreviations(source), expected)
+        for prompt, expected in [("Об умерших", "младенческ"), ("[МК dtid=1]", "младенческ."),
+                                 ("[МК dtid=1] Сохраняй авторскую пунктуацию.", "младенческ")]:
+            worker = agent()
+            worker.ask.return_value = json.dumps([{"fdiid": 30, "fields": {"f21": "младенческ"}},
+                                                   {"fdiid": 31, "empty": True}])
+            result = ocr.recognize(worker, dict(page(), dtype=1, document_schema="fields", prompt=prompt))
+            self.assertEqual(json.loads(result[0]["text"])[0]["fields"]["f21"], expected)
 
     def test_only_indexed_document_fields_get_line_break_cleanup(self):
         row = {"fdiid": 30, "dtid": 5, "f4": "Алексан-\nдра", "fields": {"f7": "Ива-\r\n  нова",

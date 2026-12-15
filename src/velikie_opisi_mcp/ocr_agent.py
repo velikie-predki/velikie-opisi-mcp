@@ -437,16 +437,24 @@ def validate_rows(rows):
     return rows
 
 
-def _join_split_words(row):
-    """Only join explicit line-break hyphenation in indexed fields."""
+def _metric_abbreviations(value):
+    # Require the title after the abbreviation to avoid changing personal initials.
+    value = re.sub(r"\bи\.\s*(д|об|о)\.\s+псаломщик(?:а|ом)?\b",
+                   lambda m: "и. " + m[1].lower() + ". псаломщика", value, flags=re.I)
+    return re.sub(r"^((?:от )?(?:младенческ|младенч|младен|слаб))(?=\s*$)", r"\1.", value, flags=re.I)
+
+
+def _join_split_words(row, *, metric_punctuation=False):
+    """Normalize explicit line-break hyphenation in indexed fields."""
     fields = row.get("fields")
     for values in (row, fields if isinstance(fields, dict) else {}):
         for key, value in values.items():
             if not isinstance(value, str) or not re.fullmatch(r"(?:f|col)?[1-9]\d*", str(key)):
                 continue
             # Keep compound names such as Ростов-на-Дону and Нижне-Ломовский.
-            values[key] = re.sub(
+            value = re.sub(
                 r"(?<=[а-яёА-ЯЁ])[-\u00ad][ \t]*\r?\n[ \t]*(?![а-яё]+-)(?=[а-яё])", "", value)
+            values[key] = _metric_abbreviations(value) if metric_punctuation else value
 
 
 def recognize(agent, batch, report=None):
@@ -473,7 +481,14 @@ def recognize(agent, batch, report=None):
             if not original:
                 prompt += " Точки на конце поля оставь только у сокращений и инициалов."
         # In-flight queues can still contain the previous compact server prompt.
-        metric = "Расшифруй метрическую книгу" in prompt or "[МК dtid=" in prompt
+        metric = ("Расшифруй метрическую книгу" in prompt or "[МК dtid=" in prompt
+                  or "обозначения крестьянского сословия" in prompt)
+        if metric and "и. д. псаломщика" not in prompt:
+            prompt += (" Перед должностью «и. д.» (исправляющий должность) не раскрывай. Пиши со строчных "
+                       "и ставь должность в родительном падеже, например «и. д. псаломщика». "
+                       "Аналогично для «и. о.» и «и. об.». Не меняй инициалы.")
+        if metric and not original and "«младенческ.»" not in prompt:
+            prompt += " Восстанавливай точки сокращений даже в конце поля, например «младенческ.», «слаб.»."
         if metric and "Общую надпись повтори" not in prompt and re.search(
                 r"умерш|смерт|погреб|захорон|death|burial", prompt, re.I):
             prompt += ("\nВ графе погребения собери слоги, растянутые поперёк листа или по высоте графы. "
@@ -536,7 +551,7 @@ def recognize(agent, batch, report=None):
             blanks.add(i)
         else:
             if indexed:
-                _join_split_words(row)
+                _join_split_words(row, metric_punctuation=metric and not original)
             groups[i].append(row)
     if len(targets) == 1 and not rows:
         blanks.add(targets[0])
