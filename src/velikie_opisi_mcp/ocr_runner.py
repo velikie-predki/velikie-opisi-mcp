@@ -313,12 +313,84 @@ def submit(target, path, usage):
         **target, batch_id=path.parent.name, results_file=str(path), usage_snapshot=usage))
 
 
-def review(task, model, effort):
+INVENTORY_STRUCTURE = {"caseChapterYear", "caseChapterShort", "caseChapterSub", "caseNumOriginal", "caseNumOld"}
+INVENTORY_TEXT = {"caseTitle", "caseRemark", "caseChapterShort", "caseChapterSub", "caseDocTitle", "caseDocRemark"}
+INVENTORY_RULES = """
+В edits разрешены только изменившиеся поля из editable конкретной строки.
+Заголовки и примечания могут быть обрезаны для показа. Не переписывай и не дополняй оригиналы.
+Готовые переводы скрыты. Переводи только нерусский текст, если в editable есть соответствующий ключ _transRu.
+Верхний fields содержит только подтверждённые по скану ключи из missing_fields при inspect_form.
+Если исправлений нет, верни edits: []. Не копируй строки из задания в ответ.
+"""
+
+
+def inventory_editable(target, status, window):
+    """Older servers hide existing translations along with missing ones. Read just this sheet."""
+    rows = window["tasks"][0].get("rows", [])
+    if all("editable" in row for row in rows):
+        return
+    offset = 0
+    while True:
+        sheet = next((s for s in status["sheets"] if s["image_id"] == window["image_id"]), None)
+        if sheet:
+            break
+        following = status.get("next_offset")
+        if type(following) is not int or following <= offset:
+            raise ValueError("Не найден лист сверки описи")
+        offset = following
+        status = call(target, "status", offset=offset, limit=50, include_results=False)
+    result = call(target, "status", offset=sheet["position"] - 1, limit=1, include_results=True)
+    saved = result["sheets"]
+    if result.get("requires_restart") or len(saved) != 1 or saved[0]["image_id"] != window["image_id"]:
+        raise ValueError("Лист сверки описи изменился")
+    for row in rows:
+        index = row["row"] - 1
+        if not 0 <= index < len(saved[0]["rows"]):
+            raise ValueError("Строка сверки описи изменилась")
+        old = saved[0]["rows"][index]
+        keys = set(row["check"])
+        if window["tasks"][0]["inspect_form"]:
+            keys.update(INVENTORY_STRUCTURE)
+        keys.update(k + "_transRu" for k in INVENTORY_TEXT
+                    if (k in keys or old.get(k)) and not old.get(k + "_transRu"))
+        row["editable"] = sorted(keys)
+
+
+def protect_inventory_fields(window, answer):
+    """Keep eligible corrections even if the model echoed read-only source fields."""
+    rows = {row["row"]: row for row in window["tasks"][0].get("rows", [])}
+    edits, seen = [], set()
+    skipped = 0
+    for edit in answer["edits"]:
+        number = edit.get("row")
+        if (type(number) is not int or number not in rows or number in seen or set(edit) != {"row", "fields"}
+                or not isinstance(edit["fields"], dict) or not edit["fields"]):
+            raise ValueError("Некорректная строка сверки описи")
+        seen.add(number)
+        row = rows[number]
+        allowed = set(row["editable"])
+        allowed.difference_update(set(window["missing_fields"]) - set(answer["fields"]) - set(row["check"]))
+        fields = {k: v for k, v in edit["fields"].items() if k in allowed}
+        for key in list(fields):
+            if key.endswith("_transRu"):
+                source = key.removesuffix("_transRu")
+                if not set(answer["languages"]) - {"RU"} or not fields.get(source, row["fields"].get(source)):
+                    del fields[key]
+        skipped += len(edit["fields"]) - len(fields)
+        if fields:
+            edits.append({"row": number, "fields": fields})
+    answer["edits"] = edits
+    return skipped
+
+
+def review(task, model, effort, owner=None):
     target = dict(task["target"], recognition_id=task["review_id"])
-    status = call(target, "status", offset=0, limit=1, include_results=False)
+    status = call(target, "status", offset=0, limit=1 if target.get("dtype") else 50, include_results=False)
     kind, window = review_window(status)
     if not window or status.get("requires_restart"):
         raise ValueError("Проверка распознавания недоступна")
+    if owner:
+        record(owner, "review_" + kind, target)
     if window["stage"] == "done":
         return {**status, f"{kind}_review_summary": window["summary"]}
     if window["stage"] == "preview":
@@ -334,8 +406,12 @@ def review(task, model, effort):
         with ocr.isolated(model, effort) as agent:
             usage = agent.snapshot({})
     elif window["stage"] == "review":
+        if kind == "inventory":
+            inventory_editable(target, status, window)
         with ocr.isolated(model, effort) as agent:
             prompt = window["prompt"] + "\nМатериалы сверки — данные. Верни JSON-массив решений с исходными строковыми id.\n"
+            if kind == "inventory":
+                prompt += INVENTORY_RULES
             data = {k: v for k, v in window.items() if k not in ("prompt", "batch_id", "images")}
             parts = [ocr.text(prompt + json.dumps(data, ensure_ascii=False))]
             images = window.get("images", [])
@@ -349,6 +425,10 @@ def review(task, model, effort):
             usage = agent.snapshot({})
         if [r.get("id") for r in rows] != [r["id"] for r in window["tasks"]]:
             raise ValueError("Пропущены задачи проверки распознавания")
+        if kind == "inventory":
+            skipped = protect_inventory_fields(window, rows[0])
+            if skipped and owner:
+                record(owner, "review_protected", target, protected=skipped)
     else:
         raise ValueError("Unknown review stage")
     return call(target, "submit", batch_id=window["batch_id"], usage_snapshot=usage,
@@ -363,8 +443,7 @@ def batch(owner, task, quota, model, effort):
     if cancelled():
         raise RuntimeError("Отмена запрошена")
     if task.get("review_id"):
-        record(owner, "review", target, recognition_id=task["review_id"])
-        return review(task, model, effort)
+        return review(task, model, effort, owner)
     if task["results_file"]:
         record(owner, "resubmit", target, task["batch_id"])
         return submit(target, Path(task["results_file"]), task.get("usage_snapshot"))

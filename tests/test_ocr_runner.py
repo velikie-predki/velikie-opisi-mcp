@@ -685,6 +685,56 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((submission["recognition_id"], submission["batch_id"], submission["jid"]), (11, "e"*32, 72))
         self.assertEqual(submission["results"][0]["image_id"], 2)
 
+    def test_inventory_review_legacy_hidden_translations_and_monitor(self):
+        task = dict(review_id=11, target=dict(inventory_id=3, dtype=0))
+        source = dict(caseTitle="Original", caseRemark="Note", caseTitle_transRu="Saved")
+        row = dict(row=1, fields=dict(caseTitle="Orig", caseRemark="Note"), check={})
+        window = dict(stage="review", prompt="Check", tasks=[dict(id="0", rows=[row], inspect_form=True)],
+                      missing_fields=["caseChapterSub"], batch_id="a"*32, image_id=2,
+                      scan_ids=[2], images=[dict(image_id=2, image_base64="image")])
+        self.request.side_effect = [
+            dict(recognition_id=11, inventory_review=window, sheets=[], next_offset=50),
+            dict(recognition_id=11, sheets=[dict(position=52, image_id=2)]),
+            dict(recognition_id=11, sheets=[dict(image_id=2, rows=[source])]),
+            dict(recognition_id=11, inventory_review_pending=True)]
+        worker = agent()
+        proposed = dict(caseTitle="Original", caseRemark="Override", caseTitle_transRu="Replacement",
+                        caseRemark_transRu="Translation", caseChapterShort="Section", caseChapterSub="Unconfirmed")
+        worker.ask.return_value = json.dumps([dict(id="0", edits=[dict(row=1, fields=proposed)],
+                                                   fields=[], languages=["UA"], manual=0)])
+        with patch.object(ocr, "isolated", return_value=nullcontext(worker)):
+            runner.review(task, runner.DEFAULT_MODEL, "low", OWNER)
+        prompt = worker.ask.call_args.args[0][0]["text"]
+        self.assertNotIn("Saved", prompt)
+        self.assertNotIn("caseTitle_transRu", prompt)
+        self.assertIn("caseRemark_transRu", prompt)
+        read = self.request.call_args_list[2].args[0]
+        self.assertEqual((read["offset"], read["limit"], read["include_results"]), (51, 1, True))
+        answer = json.loads(self.request.call_args.args[0]["results"][0]["text"])[0]
+        self.assertEqual(answer["edits"], [dict(row=1, fields=dict(caseRemark_transRu="Translation",
+                                                                 caseChapterShort="Section"))])
+        self.assertEqual(answer["languages"], ["UA"])
+        self.assertEqual(source["caseTitle_transRu"], "Saved")
+        events = ocr_monitor.events(OWNER)
+        self.assertEqual([e["kind"] for e in events], ["review_protected", "review_inventory"])
+        self.assertEqual(events[-1]["stage"], "Сверка описи")
+        runner.record(OWNER, "review", task["target"])
+        self.assertEqual(ocr_monitor.events(OWNER)[0]["stage"], "Сверка описи")
+
+    def test_inventory_review_respects_explicit_permissions_and_row_numbers(self):
+        row = dict(row=41, editable=["caseDateBegin"], check={"caseDateBegin": "verify_year"})
+        window = dict(tasks=[dict(rows=[row])], missing_fields=[])
+        answer = dict(fields=[], languages=["RU"], edits=[dict(row=41, fields=dict(caseDateBegin="1869",
+                                                                                caseTitle="Original"))])
+        with patch.object(runner, "call") as api:
+            runner.inventory_editable({}, {}, window)
+            api.assert_not_called()
+        self.assertEqual(runner.protect_inventory_fields(window, answer), 1)
+        self.assertEqual(answer["edits"], [dict(row=41, fields=dict(caseDateBegin="1869"))])
+        answer["edits"][0]["row"] = 1
+        with self.assertRaises(ValueError):
+            runner.protect_inventory_fields(window, answer)
+
     def test_tree_preview_checks_rows_before_apply(self):
         task = dict(review_id=11, target=dict(inventory_id=3, dtype=1))
         window = dict(stage="preview", summary=dict(source_rows=5, added=0, manual=0),

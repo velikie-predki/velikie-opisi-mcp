@@ -22,7 +22,9 @@ STAGES = {
     "wait_site": "Нет связи с сайтом · ожидаем повтор",
     "network_retry": "Повтор после сбоя связи",
     "retry_empty": "Пустой ответ или превышен лимит", "save": "Результат сохранён",
-    "submit": "Сдача на сайт", "resubmit": "Повторная сдача файла", "review": "Проверка документа",
+    "submit": "Сдача на сайт", "resubmit": "Повторная сдача файла", "review": "Проверка результата",
+    "review_inventory": "Сверка описи", "review_document": "Проверка документа", "review_tree": "Проверка дерева",
+    "review_protected": "Пропущены изменения защищённых полей",
     "accepted": "Пачка принята", "retry": "Есть отклонённые листы", "review_next": "Проверка продолжается",
     "complete": "Объект завершён", "error": "Ошибка", "stop": "Процесс завершён",
 }
@@ -40,7 +42,7 @@ REASONS = {
 }
 COUNTERS = {"count", "accepted", "rejected", "recognized", "total", "result_rows", "input_tokens",
             "output_tokens", "retry_at", "seconds", "recognition_id", "first", "last", "fragments",
-            "short", "weekly", "enhanced", "attempt"}
+            "short", "weekly", "enhanced", "attempt", "protected"}
 
 
 def log_file():

@@ -40,6 +40,8 @@ def read(path, sql, params=()):
 
 def describe(stage, data):
     parts = []
+    if "protected" in data:
+        parts.append(f"Полей без изменений {data['protected']}")
     if "attempt" in data:
         parts.append(f"Повтор № {data['attempt']}")
     if "first" in data:
@@ -82,6 +84,8 @@ def events(owner="", after=0, limit=250, *, labels=None):
     labels = labels or {}
     for number, ts, who, stage, raw in rows:
         data = json.loads(raw)
+        if stage == "review" and data.get("object", "").startswith("Опись №"):
+            stage = "review_inventory"
         result.append(dict(id=number, ts=ts, owner=who, stage=STAGES.get(stage, stage),
                            kind="error" if stage == "error" or data.get("issue") else stage,
                            detail=describe(stage, data), batch=data.get("batch"),
@@ -101,6 +105,8 @@ def describe_queue(owner, state, last):
     if not isinstance(usage, dict):
         usage = {}
     ts, stage, data = last or (0, "", {})
+    if stage == "review" and target and not target.get("dtype"):
+        stage = "review_inventory"
     progress = data if stage == "read" else receipt
     hold = state.get("hold")
     retry = state.get("next_check_at")
