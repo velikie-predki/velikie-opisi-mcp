@@ -31,6 +31,46 @@ def agent():
 
 
 class AgentTests(unittest.TestCase):
+    def test_media_limit_counts_decoded_bytes_over_all_turns_before_sending(self):
+        self.assertEqual(ocr.MAX_INLINE_MEDIA, 25165824)
+        worker = object.__new__(ocr.Agent)
+        worker.turns, worker.id, worker.chunks = 0, OWNER, []
+        def reply(*args, **kwargs):
+            worker.chunks.append("[]")
+            return {"stopReason": "end_turn"}
+        worker.request = Mock(side_effect=reply)
+        images = [ocr.image(base64.b64encode(bytes(n)).decode()) for n in (1, 2, 3)]
+        with patch.object(ocr, "MAX_INLINE_MEDIA", 6):
+            worker.ask(images[:2] + [ocr.text("context")])
+            worker.ask(images[2:])
+            with self.assertRaises(ocr.MediaLimit):
+                worker.ask(images[:1])
+            self.assertEqual(worker.request.call_count, 2)
+            worker.media_bytes = 0
+            with self.assertRaises(ocr.MediaLimit):
+                worker.ask(images + images[:1])
+            self.assertEqual(worker.request.call_count, 2)
+
+    def test_oversized_details_include_context_and_do_not_reach_cli(self):
+        worker = agent()
+        worker.ask.return_value = '{"crops":[]}'
+        details = [(30, (0, 0, 1, 1), "YWI=")]
+        with patch.object(ocr_canvas, "instruction", return_value=""), \
+                patch.object(ocr_canvas, "render", return_value=details), \
+                patch.object(ocr, "MAX_INLINE_MEDIA", 4):
+            with self.assertRaises(ocr.MediaLimit):
+                ocr.recognize(worker, dict(page(), allow_image_processing=True))
+        worker.ask.assert_called_once()
+
+    def test_single_sheet_keeps_originals_and_prioritizes_its_own_details(self):
+        report = Mock()
+        context = (32, (0, 0, 1, 1), "YWI=")
+        target = (30, (0, 0, 1, 1), "YQ==")
+        self.assertEqual(ocr.fit_details([context, target], 2, [30], report), [target])
+        report.assert_called_once_with("limit_details", fragments=1)
+        self.assertEqual(ocr.fit_details([context, target], 3, [30], None), [context, target])
+        self.assertEqual(ocr.fit_details([context, target], 0, [30], None), [])
+
     def test_dns_requires_only_lookup_errors_in_current_turn(self):
         with TemporaryDirectory() as folder:
             worker = object.__new__(ocr.Agent)
@@ -489,6 +529,22 @@ class ControllerTests(unittest.TestCase):
         for i, delay in enumerate((30, 60, 120, 300, 600, 600)):
             self.assertIn(f"№ {i+1}", waits[i]["detail"])
             self.assertIn(f"{delay} с", waits[i]["detail"])
+
+    def test_media_limit_requests_smaller_batch_in_same_run(self):
+        self.enqueue("/recognize-inventory 11 recognition_id=51")
+        smaller = dict(page(), recognition_id=51, batch_id="b"*32,
+                       images=page()["images"][:1], target_image_ids=[30], context_image_id=None)
+        self.request.side_effect = [dict(page(), recognition_id=51),
+                                    dict(recognition_id=51, can_retry=True, next_limit=1),
+                                    smaller, dict(complete=True, recognition_id=51)]
+        with patch.object(ocr, "recognize", side_effect=[ocr.MediaLimit(), [dict(image_id=30, empty=True, text="[]")]]):
+            runner.drive(OWNER)
+        bodies = [c.args[0] for c in self.request.call_args_list]
+        self.assertEqual([b["action"] for b in bodies], ["exchange", "retry_empty", "exchange", "submit"])
+        self.assertEqual({b["recognition_id"] for b in bodies}, {51})
+        self.assertEqual(bodies[1]["batch_id"], "a"*32)
+        self.assertEqual(bodies[3]["batch_id"], "b"*32)
+        self.assertIn("split_media", [e["kind"] for e in ocr_monitor.events(OWNER)])
 
     def test_site_retry_exact_submit_and_reset_after_recovery(self):
         self.enqueue("/recognize-inventory 11")

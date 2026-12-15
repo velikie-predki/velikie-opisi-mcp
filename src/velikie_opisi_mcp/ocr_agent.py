@@ -15,6 +15,36 @@ from contextlib import contextmanager
 
 from .antigravity_usage import transcript_snapshot, valid_conversation
 
+# Antigravity's inline media limit covers the entire conversation, including prior turns.
+MAX_INLINE_MEDIA = 24 * 1024 * 1024
+
+
+def jpeg_size(data):
+    """Byte count of a base64 JPEG without allocating a second copy."""
+    return len(data) * 3 // 4 - int(data.endswith("=")) - int(data.endswith("=="))
+
+
+class MediaLimit(RuntimeError):
+    def __init__(self):
+        super().__init__("media_limit")
+
+
+def fit_details(details, remaining, targets, report):
+    if sum(jpeg_size(data) for _, _, data in details) <= remaining:
+        return details
+    if len(targets) > 1:
+        raise MediaLimit()
+    # A single target cannot be split. Keep its details ahead of context-only crops.
+    selected = []
+    for item in sorted(details, key=lambda d: d[0] != targets[0]):
+        size = jpeg_size(item[2])
+        if size <= remaining:
+            remaining -= size
+            selected.append(item)
+    if report:
+        report("limit_details", fragments=len(selected))
+    return selected
+
 
 PROFILE = """---
 name: book-ocr
@@ -193,6 +223,10 @@ class Agent:
                     captured_at_ms=time.time_ns() // 1_000_000, client_surface="antigravity-cli")
 
     def ask(self, parts):
+        used = getattr(self, "media_bytes", 0) + sum(jpeg_size(p["data"]) for p in parts if p["type"] == "image")
+        if used > MAX_INLINE_MEDIA:
+            raise MediaLimit()
+        self.media_bytes = used
         self.chunks.clear()
         self.turns += 1
         reply = self.request("session/prompt", {"sessionId": self.id, "prompt": parts}, timeout=1500)
@@ -206,6 +240,8 @@ class Agent:
                 raise EmptyResponse("Пустой ответ")
             decode(answer)
         except (json.JSONDecodeError, EmptyResponse):
+            if "request inline media budget exceeded: request media exceeds limit" in answer:
+                raise MediaLimit() from None
             # ACP can stream a partial attempt and the CLI's successful retry as one message.
             # Never salvage rows from a broken attempt or guess a boundary inside JSON.
             for _ in range(6):
@@ -329,6 +365,8 @@ def recognize(agent, batch, report=None):
         if report:
             report("render")
         details = render(scans, rows["crops"])
+        remaining = MAX_INLINE_MEDIA - sum(jpeg_size(s["image_base64"]) for s in scans)
+        details = fit_details(details, remaining, targets, report)
         if report:
             report("details" if details else "fallback", fragments=len(details))
         parts = [text("Обработка завершена. Повтор недоступен. Учитывай все исходные листы. Верни итоговый JSON-массив.")]

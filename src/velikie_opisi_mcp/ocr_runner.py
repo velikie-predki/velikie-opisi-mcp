@@ -384,8 +384,10 @@ def batch(owner, task, quota, model, effort):
                enhanced=int(page.get("allow_image_processing") is True))
         try:
             results = ocr.recognize(agent, page, report)
-        except ocr.EmptyResponse:
-            report("retry_empty")
+        except (ocr.EmptyResponse, ocr.MediaLimit) as exc:
+            if isinstance(exc, ocr.MediaLimit) and len(positions) <= 1:
+                raise
+            report("split_media" if isinstance(exc, ocr.MediaLimit) else "retry_empty")
             receipt = call(target, "retry_empty", batch_id=batch_id, usage_snapshot=agent.snapshot({}))
             if not receipt["can_retry"]:
                 raise ValueError("Пустой ответ на один лист")

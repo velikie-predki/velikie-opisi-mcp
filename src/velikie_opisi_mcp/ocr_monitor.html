@@ -80,8 +80,9 @@ function show(data){
   $('info').textContent=notes.join('  ·  ');
  }
  const kinds={errors:['error','retry','retry_empty','fallback','recover','resubmit','quota_exhausted','quota_unavailable',
-   'wait_dns','wait_cli','wait_site','network_retry','split_details'],
-   usage:['save','agent','quota','quota_low','usage_settling','quota_exhausted','quota_unavailable'],zoom:['render','details','fallback']};
+   'wait_dns','wait_cli','wait_site','network_retry','split_details','split_media','limit_details'],
+   usage:['save','agent','quota','quota_low','usage_settling','quota_exhausted','quota_unavailable'],
+   zoom:['render','details','fallback','split_details','split_media','limit_details']};
  const filter=kinds[$('filter').value],events=data.events.filter(e=>!filter||filter.includes(e.kind));
  const key=JSON.stringify([picker.value,$('filter').value,events.map(e=>[e.id,e.name])]);
  if(key===last)return;
