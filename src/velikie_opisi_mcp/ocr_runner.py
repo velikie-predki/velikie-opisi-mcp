@@ -18,7 +18,13 @@ from .ocr_events import record, reason, quota_levels, run_for_batch, target_name
 from .ocr_monitor import MonitorStartError, launch as launch_monitor
 
 DEFAULT_MODEL = "gemini-4-carbon"
+INVENTORY_EFFORT = "low"
 NETWORK_DELAYS = (30, 60, 120, 300, 600)
+
+
+def whole_inventory(target):
+    return (not target.get("dtype") and target.get("jid") in (None, -1)
+            and not target.get("sheet_ids"))
 
 
 def monitor_link(conversation):
@@ -176,6 +182,8 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
         raise ValueError("Передайте commands из команды сайта. Для продолжения используйте resume.")
     if (run_choice and not tasks) or (recognition_id and action != "cancel"):
         raise ValueError("Проверьте параметры действия очереди")
+    if tasks and all(whole_inventory(t) for t in tasks):
+        effort = None
     if action == "monitor":
         with queue.session(conversation) as state:
             if not state["jobs"]:
@@ -238,6 +246,9 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
                 state["hold"] = None
         if action == "pause":
             state["hold"] = "paused_by_user"
+        if action in ("start", "one", "resume") and all(
+                whole_inventory(j["target"]) for j in state["jobs"] if not j["done"]):
+            state["effort"] = effort = INVENTORY_EFFORT
         if action == "resume":
             if not queue.job(state):
                 raise ValueError("В очереди нет незавершённых запусков")
@@ -594,8 +605,13 @@ def drive(owner, once=False):
             if task["state"] != "ready":
                 return
             state["active"]["controller"] = True
-            model = state.get("model", DEFAULT_MODEL) if task["target"].get("jid") else DEFAULT_MODEL
-            effort = state.get("effort")
+            target = task["target"]
+            # Apply per task even in mixed queues and old queues saved without an effort.
+            if whole_inventory(target):
+                model, effort = DEFAULT_MODEL, INVENTORY_EFFORT
+            else:
+                model = state.get("model", DEFAULT_MODEL) if target.get("jid") else DEFAULT_MODEL
+                effort = state.get("effort")
         callback = server.recognition_wait.set(lambda n: network_wait(owner, "wait_site", n, task["ticket"]))
         try:
             try:

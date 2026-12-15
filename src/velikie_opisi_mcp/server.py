@@ -535,6 +535,7 @@ def inventory_recognition_queue(
     """Личная очередь OCR через установленный Antigravity CLI. Только по команде владельца подписки.
     start — передать команды /recognize-inventory. При choice_required спросите пользователя,
     затем повторите с возвращёнными commands и run_choice=continue или new. Смена effort не означает согласия.
+    Целые описи и их сверка всегда используют Gemini 4 Carbon Low независимо от model и effort.
     Для продолжения сверки завершённой описи или документа используйте start и точный recognition_id
     в commands, run_choice=review или суффикс review=1. Повторное распознавание не запускается.
     cancel — окончательно отменить текущий запуск по conversation и recognition_id с отметкой на сайте.

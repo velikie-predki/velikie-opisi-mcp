@@ -521,6 +521,34 @@ class ControllerTests(unittest.TestCase):
             runner.control("cancel", OWNER, recognition_id=12)
         self.request.assert_not_called()
 
+    def test_whole_inventory_uses_carbon_low_even_after_resume(self):
+        self.controls()
+        self.request.return_value = dict(recognition_id=51, recognized=0, total=2)
+        runner.control("start", OWNER, ["/recognize-inventory 11 recognition_id=51"], effort="high")
+        with queue.session(OWNER) as state:
+            self.assertEqual(state["effort"], "low")
+            state.update(hold="paused_by_user", effort="high")
+        self.assertTrue(runner.control("resume", OWNER, effort="medium")["started"])
+        with queue.session(OWNER) as state:
+            self.assertEqual(state["effort"], "low")
+            state.pop("effort")
+        self.request.side_effect = [dict(page(), recognition_id=51), dict(complete=True, recognition_id=51)]
+        runner.drive(OWNER)
+        ocr.isolated.assert_called_once_with("gemini-4-carbon", "low")
+
+    def test_carbon_low_is_per_task_for_inventory_review_in_a_mixed_queue(self):
+        self.enqueue("/recognize-inventory 11 recognition_id=51\n/recognize-inventory 12 dtype=1 recognition_id=52"
+                     "\n/recognize-inventory 13 jid=7 recognition_id=53\n/recognize-inventory 14 recognition_id=54 sheets=30,31")
+        with queue.session(OWNER) as state:
+            state.update(model="custom-model", effort="medium")
+            state["jobs"][0]["review_id"] = 51
+        self.request.side_effect = [dict(complete=True, recognition_id=i) for i in (52, 53, 54)]
+        with patch.object(runner, "review", return_value=dict(complete=True, recognition_id=51)) as review:
+            runner.drive(OWNER)
+        self.assertEqual(review.call_args.args[1:3], ("gemini-4-carbon", "low"))
+        self.assertEqual([c.args for c in ocr.isolated.call_args_list],
+                         [("gemini-4-carbon", "medium"), ("custom-model", "medium"), ("gemini-4-carbon", "medium")])
+
     def test_queue_isolates_batches_and_keeps_selection(self):
         self.enqueue("/recognize-inventory 11\n/recognize-inventory 12 dtype=1 jid=13 recognition_id=5 sheets=30,31")
         def response(body):
