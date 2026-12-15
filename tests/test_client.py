@@ -1143,6 +1143,21 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(params.get_list("archives[]"), ["1", "2"])
                 self.assertEqual(params["did"], "10")
 
+    def test_case_output_language_is_scoped_to_each_request(self):
+        requests = []
+        c = self.make(lambda req: requests.append(req) or httpx.Response(200, json={"result": {"items": []}}))
+        c.csrf = "x"
+        with patch.object(server, "client", c):
+            server.list_cases(10)
+            server.list_cases(10, full_fields=True, original=True)
+            server.search("query", scope="inventory_cases", parent_id=10, original=False)
+            server.search("query", where="records", original=True)
+        self.assertNotIn("original", requests[0].url.params)
+        self.assertEqual(requests[1].url.params["full_fields"], "1")
+        self.assertEqual(requests[1].url.params["original"], "1")
+        self.assertEqual(requests[2].url.params["original"], "0")
+        self.assertNotIn("original", requests[3].url.params)
+
     def test_inventory_import_chooses_configuration_mode(self):
         requests = []
         c = self.make(lambda req: requests.append(req) or httpx.Response(200, json={"success": True}))

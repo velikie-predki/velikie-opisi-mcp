@@ -122,12 +122,15 @@ def list_inventories(fund_id: int, limit: int = 100, offset: int = 0) -> dict:
 
 
 @app.tool(annotations=READ)
-def list_cases(inventory_id: int, full_fields: bool = False, limit: int = 100, offset: int = 0) -> dict:
+def list_cases(inventory_id: int, full_fields: bool = False, limit: int = 100, offset: int = 0,
+               original: bool | None = None) -> dict:
     """Дела описи: шифр, заголовок, даты, листаж, примечание.
     full_fields=true соответствует выключенному классическому виду: все видимые настроенные поля.
+    По умолчанию каждое поле показывается по-русски, при пустом переводе используется оригинал.
+    original=true показывает исходные поля, original=false выбирает русский явно.
     Если архив отключил выдачу заголовков, ВО вернёт ссылку на дело в поле url.
     """
-    return api().read("cases", id=inventory_id, full_fields=full_fields, limit=limit, offset=offset)
+    return api().read("cases", id=inventory_id, full_fields=full_fields, limit=limit, offset=offset, original=original)
 
 
 @app.tool(annotations=READ)
@@ -201,8 +204,10 @@ class SearchRows(HTMLParser):
 def search(query: str, where: Literal["funds", "cases", "documents", "records", "projects"] = "cases",
            scope: Literal["global", "archive_funds", "inventory_cases", "project_documents", "document_records", "project_records", "catalog_projects"] = "global",
            parent_id: int | None = None, limit: int = 100, offset: int = 0,
-           filters: dict[str, Any] | None = None) -> dict:
+           filters: dict[str, Any] | None = None, original: bool | None = None) -> dict:
     """Все виды поиска через публичный AJAX ВО. parent_id — архив/опись/проект/документ для локального поиска.
+    Для выдачи дел original=true показывает оригинал. По умолчанию каждое поле берётся из русского
+    перевода с возвратом к оригиналу, если перевод пуст. Поиск учитывает оба языка.
     filters: archives/projects (массивы ID), useMorphology, addAsterisks, highlightMatches,
     searchFund/searchInv/searchCase, searchDateBegin/searchDateEnd, includeWODate, onlyMistakes,
     includeUnlinked, archivesAll, projectsAll, docSearchText, docCatalog, sortMode (0..3),
@@ -223,6 +228,8 @@ def search(query: str, where: Literal["funds", "cases", "documents", "records", 
     params = {"findWhere": ["funds", "cases", "documents", "records", "projects"].index(where),
         "findType": scopes[scope], "did": parent_id, "searchText": query, "limit": limit,
         "fromIndex": offset, "useMorphology": True, "highlightMatches": False, **(filters or {})}
+    if where == "cases" and original is not None:
+        params["original"] = original
     try:
         result = api().ajax("find", params)
     except ApiError as exc:
@@ -236,9 +243,10 @@ def search(query: str, where: Literal["funds", "cases", "documents", "records", 
 @app.tool(annotations=WRITE)
 def set_view_options(show_unverified: bool = True, show_empty: bool = True, only_with_documents: bool = False,
                      show_dropped_funds: bool = True, hide_dropped_cases: bool = False,
-                     translation_only: bool = False, merge_main_base: bool = True) -> dict:
+                     translation_only: bool = True, merge_main_base: bool = True) -> dict:
     """Настройки просмотра текущего MCP: те же флажки, что на сайте. Меняют только локальные cookies процесса.
     По умолчанию непроверенные ИИ-строки видны, как на сайте; выбор сохраняется до перезапуска MCP.
+    translation_only=false включает оригиналы для дел. Параметр original отдельного запроса имеет приоритет.
     """
     values = {"vpShowUnverified": show_unverified, "vpShowEmpty2": show_empty,
         "vpShowOnlyDocs": only_with_documents, "vpArchShowDroppedOut": show_dropped_funds,

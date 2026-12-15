@@ -16,7 +16,7 @@
 | `archives` | `limit`, `offset` |
 | `funds` | `id` архива, `limit`, `offset` |
 | `inventories` | `id` фонда, `limit`, `offset` |
-| `cases` | `id` описи, `full_fields=0/1`, `limit`, `offset` |
+| `cases` | `id` описи, `full_fields=0/1`, `original=0/1`, `limit`, `offset` |
 | `projects` | `limit`, `offset` |
 | `documents` | `id` проекта, `sort=cipher/title/dates`, `dir=asc/desc`, `limit`, `offset` |
 | `records` | `id` документа, `limit`, `offset` |
@@ -28,8 +28,10 @@
 Для внутренних описей (`invNumerationMode=4`) поля `caseDocTitle_transRu`,
 `caseDocRemark`, `caseDocRemark_transRu` настраиваются через `configure_fields`,
 передаются штатным CRUD/импортом и отображаются `list_cases` вместе с другими
-полями документа. `full_fields=true` использует полную таблицу описи;
-переводы показываются вместе с оригиналами, как на сайте.
+полями документа. `full_fields=true` использует полную таблицу описи.
+Публичный список дел и AJAX-поиск по делам по умолчанию подставляют русский перевод
+в каждое поле отдельно и используют оригинал при пустом переводе.
+`original=1` выбирает только исходные поля, `original=0` явно выбирает русский режим.
 `docDataType` — вид документа сайта; `dtid`/ID в `document_schema` — конкретный тип
 данных внутри документа; `type_id` — тип поля:
 0 текст, 1 многострочный, 2 число, 3 автоинкремент, 4 дата,
