@@ -1056,6 +1056,24 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"loadToDocumentWithConfig", requests[0].content)
         self.assertIn(b"colCfg", requests[0].content)
 
+    def test_recognition_insert_previews_and_submits_the_same_typed_records(self):
+        requests = []
+        c = self.make(lambda req: requests.append(req) or httpx.Response(200, json={"result": {"success": True}}))
+        c.csrf, c.authenticated = "x", True
+        revision = "a" * 64
+        token = "b" * 48
+        records = [server.RecognitionResultInsertion(dtid=3, fields={"col4":"Partial"}, parent=None),
+                   server.RecognitionResultInsertion(dtid=3, fields={"col4":"Detail"}, parent=(90, 0))]
+        with patch.object(server, "client", c):
+            server.preview_ai_recognition_insert(17, revision, 90, records, publish=True)
+            server.insert_ai_recognition_records(17, revision, 90, records, preview_token=token, publish=True)
+        preview, applied = (json.loads(req.content) for req in requests)
+        self.assertEqual(applied, {**preview, "preview_token": token})
+        self.assertEqual(preview["records"], [{"dtid":3, "fields":{"col4":"Partial"}, "parent":None},
+                                             {"dtid":3, "fields":{"col4":"Detail"}, "parent":[90, 0]}])
+        self.assertEqual([req.url.params["action"] for req in requests], ["preview_insert", "insert"])
+        self.assertTrue(all(req.url.params["api_action"] == "recognition_result_update" for req in requests))
+
     def test_update_ai_recognition_result_preserves_explicit_root_and_revision(self):
         requests = []
         revision = "a" * 64

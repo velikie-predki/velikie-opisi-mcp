@@ -902,7 +902,7 @@ def get_ai_recognition_result(recognition_id: Annotated[int, Field(gt=0)], sourc
                               offset: Annotated[int, Field(ge=0)] = 0) -> dict:
     """Разобранный результат по листам: image_id и распознанные строки (ИИ) или текст (Родотека).
     Передайте id и src из истории. Администратору проекта для готового слоя записей
-    документа также возвращается revision для update_ai_recognition_result.
+    документа также возвращается revision для правки или дополнения OCR-слоя.
     next_offset продолжает выборку листов, null означает конец.
     """
     return _read_recognition("aiRecognition", {"action": "resultjson", "id": recognition_id,
@@ -939,6 +939,60 @@ def update_ai_recognition_result(recognition_id: Annotated[int, Field(strict=Tru
         raise ToolError("Ответ о сохранении слоя потерян. Проверьте текущую ревизию и строки перед повтором.") from None
     except ApiError as error:
         raise ToolError(str(error)) from None
+
+
+class RecognitionResultInsertion(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    dtid: Annotated[int, Field(strict=True, gt=0)]
+    fields: dict[str, str | None]
+    parent: tuple[Annotated[int, Field(strict=True, gt=0)], Annotated[int, Field(strict=True, ge=0)]] | None = None
+
+
+def _recognition_result_insert(action: str, recognition_id: int, revision: str, image_id: int,
+                               records: list[RecognitionResultInsertion], publish: bool, preview_token: str | None = None) -> dict:
+    connection = api()
+    body = {"recognition_id": recognition_id, "revision": revision, "image_id": image_id,
+        "records": [record.model_dump(mode="json", exclude_unset=True) for record in records], "publish": publish}
+    if preview_token is not None:
+        body["preview_token"] = preview_token
+    try:
+        connection.ready()
+        return connection.request("recognition_result_update", params={"action": action}, post=True, body=body)
+    except ConnectionFailed:
+        raise ToolError("Сайт не подтвердил ответ. Перечитайте ревизию и строки; повтор этого же подтверждённого плана не создаст дубль.") from None
+    except ApiError as error:
+        raise ToolError(str(error)) from None
+
+
+@app.tool(annotations=READ)
+def preview_ai_recognition_insert(recognition_id: Annotated[int, Field(strict=True, gt=0)],
+                                  revision: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")],
+                                  image_id: Annotated[int, Field(strict=True, gt=0)],
+                                  records: Annotated[list[RecognitionResultInsertion], Field(min_length=1, max_length=500)],
+                                  publish: bool = False) -> dict:
+    """Предпросмотр добавления записей на исходный скан завершённого прогона табличного документа.
+    Администратору проекта. Возьмите revision из get_ai_recognition_result. Пропущенный лист допустим,
+    если сайт подтверждает его по сохранённому составу прогона. Для неполной записи передайте только
+    читаемые colN её типа dtid. Строки добавляются в конец выбранного листа.
+    Для дерева укажите parent=[image_id,row_index] существующего узла или явный null для корня.
+    publish=true включает точечное дополнение действующей публикации. По умолчанию меняется только слой.
+    """
+    return _recognition_result_insert("preview_insert", recognition_id, revision, image_id, records, publish)
+
+
+@app.tool(annotations=WRITE)
+def insert_ai_recognition_records(recognition_id: Annotated[int, Field(strict=True, gt=0)],
+                                  revision: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")],
+                                  image_id: Annotated[int, Field(strict=True, gt=0)],
+                                  records: Annotated[list[RecognitionResultInsertion], Field(min_length=1, max_length=500)],
+                                  preview_token: Annotated[str, Field(pattern=r"^[a-f0-9]{48}$")],
+                                  publish: bool = False) -> dict:
+    """Добавить строки по плану preview_ai_recognition_insert. Передайте тот же список в том же порядке,
+    ту же ревизию и флаг publish, а также preview_token из этой сессии. При publish=true в существующую
+    публикацию попадут только новые записи. Ответ содержит ссылочные ID записей и новую ревизию слоя.
+    """
+    return _recognition_result_insert("insert", recognition_id, revision, image_id, records, publish, preview_token)
 
 
 @app.tool(annotations=READ)

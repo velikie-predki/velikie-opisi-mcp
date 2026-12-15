@@ -77,6 +77,15 @@
 - `oper=aiRecognition&action=resultjson&id=…`: `src=ai` или `src=rod`, `start`,
   `limit` (1–100). Ответ содержит `sheets`, `total_sheets`, `next_offset`.
 
+`POST ?api_action=recognition_result_update&action=preview_insert` проверяет дополнение
+завершённого табличного распознавания. Тело содержит `recognition_id`, `revision`,
+`image_id`, `records` с объектами `{dtid, fields, parent?}` и переключатель `publish`
+(по умолчанию false). `parent` обязателен для дерева и принимает `null` или координаты
+`[image_id, row_index]`. `action=insert` принимает то же тело с `preview_token`,
+действующим 15 минут в той же сессии. При `publish=true` возвращаются
+`published_record_ids` только добавленных записей. Повтор той же подтверждённой
+операции возвращает сохранённую квитанцию или отказ по ревизии.
+
 ### Сборка описей по предпросмотру
 
 `POST ?api_action=inventory_assembly&action=preview` с `X-VO-CSRF`:
