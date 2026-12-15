@@ -15,13 +15,8 @@ from contextlib import contextmanager
 
 from .antigravity_usage import transcript_snapshot, valid_conversation
 
-# Antigravity's inline media limit covers the entire conversation, including prior turns.
+# Budget the full base64 payload sent to ACP, including earlier images in the conversation.
 MAX_INLINE_MEDIA = 24 * 1024 * 1024
-
-
-def jpeg_size(data):
-    """Byte count of a base64 JPEG without allocating a second copy."""
-    return len(data) * 3 // 4 - int(data.endswith("=")) - int(data.endswith("=="))
 
 
 class MediaLimit(RuntimeError):
@@ -30,14 +25,14 @@ class MediaLimit(RuntimeError):
 
 
 def fit_details(details, remaining, targets, report):
-    if sum(jpeg_size(data) for _, _, data in details) <= remaining:
+    if sum(len(data) for _, _, data in details) <= remaining:
         return details
     if len(targets) > 1:
         raise MediaLimit()
     # A single target cannot be split. Keep its details ahead of context-only crops.
     selected = []
     for item in sorted(details, key=lambda d: d[0] != targets[0]):
-        size = jpeg_size(item[2])
+        size = len(item[2])
         if size <= remaining:
             remaining -= size
             selected.append(item)
@@ -223,7 +218,7 @@ class Agent:
                     captured_at_ms=time.time_ns() // 1_000_000, client_surface="antigravity-cli")
 
     def ask(self, parts):
-        used = getattr(self, "media_bytes", 0) + sum(jpeg_size(p["data"]) for p in parts if p["type"] == "image")
+        used = getattr(self, "media_bytes", 0) + sum(len(p["data"]) for p in parts if p["type"] == "image")
         if used > MAX_INLINE_MEDIA:
             raise MediaLimit()
         self.media_bytes = used
@@ -394,7 +389,7 @@ def recognize(agent, batch, report=None):
         if report:
             report("render")
         details = render(scans, rows["crops"])
-        remaining = MAX_INLINE_MEDIA - sum(jpeg_size(s["image_base64"]) for s in scans)
+        remaining = MAX_INLINE_MEDIA - sum(len(s["image_base64"]) for s in scans)
         details = fit_details(details, remaining, targets, report)
         if report:
             report("details" if details else "fallback", fragments=len(details))

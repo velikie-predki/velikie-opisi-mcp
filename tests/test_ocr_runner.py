@@ -59,7 +59,7 @@ class AgentTests(unittest.TestCase):
                 with ocr.agent_workspace():
                     pass
 
-    def test_media_limit_counts_decoded_bytes_over_all_turns_before_sending(self):
+    def test_media_limit_counts_base64_bytes_over_all_turns_before_sending(self):
         self.assertEqual(ocr.MAX_INLINE_MEDIA, 25165824)
         worker = object.__new__(ocr.Agent)
         worker.turns, worker.id, worker.chunks = 0, OWNER, []
@@ -68,7 +68,7 @@ class AgentTests(unittest.TestCase):
             return {"stopReason": "end_turn"}
         worker.request = Mock(side_effect=reply)
         images = [ocr.image(base64.b64encode(bytes(n)).decode()) for n in (1, 2, 3)]
-        with patch.object(ocr, "MAX_INLINE_MEDIA", 6):
+        with patch.object(ocr, "MAX_INLINE_MEDIA", 12):
             worker.ask(images[:2] + [ocr.text("context")])
             worker.ask(images[2:])
             with self.assertRaises(ocr.MediaLimit):
@@ -85,7 +85,7 @@ class AgentTests(unittest.TestCase):
         details = [(30, (0, 0, 1, 1), "YWI=")]
         with patch.object(ocr_canvas, "instruction", return_value=""), \
                 patch.object(ocr_canvas, "render", return_value=details), \
-                patch.object(ocr, "MAX_INLINE_MEDIA", 4):
+                patch.object(ocr, "MAX_INLINE_MEDIA", 12):
             with self.assertRaises(ocr.MediaLimit):
                 ocr.recognize(worker, dict(page(), allow_image_processing=True))
         worker.ask.assert_called_once()
@@ -94,9 +94,9 @@ class AgentTests(unittest.TestCase):
         report = Mock()
         context = (32, (0, 0, 1, 1), "YWI=")
         target = (30, (0, 0, 1, 1), "YQ==")
-        self.assertEqual(ocr.fit_details([context, target], 2, [30], report), [target])
+        self.assertEqual(ocr.fit_details([context, target], 4, [30], report), [target])
         report.assert_called_once_with("limit_details", fragments=1)
-        self.assertEqual(ocr.fit_details([context, target], 3, [30], None), [context, target])
+        self.assertEqual(ocr.fit_details([context, target], 8, [30], None), [context, target])
         self.assertEqual(ocr.fit_details([context, target], 0, [30], None), [])
 
     def test_dns_requires_only_lookup_errors_in_current_turn(self):
