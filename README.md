@@ -304,6 +304,11 @@ Antigravity, которую определяет хук. MCP прочитает 
   дела без образов и без заданий, глобальные OCR-слои и вся ИИ-история;
 - `trash_inventory_images` — штатная корзина проверенных дублей без заданий,
   дел и OCR; оригинал удаляется, если у него больше нет живых половин;
+- `preview_document_image_trash(document_id, image_ids)` — предпросмотр выбора
+  обработанных образов документа. В `affected.images` указан точный список, а в
+  `affected.file_ids_to_trash` и `affected.file_ids_to_keep` — судьба исходников;
+- `trash_document_images(document_id, image_ids, preview_token)` — та же корзина для
+  документов. После согласия оператора передайте тот же список ID в том же порядке;
 - `trash_empty_inventory` — штатная корзина проверенной пустой карточки;
 - `reorder_inventory_images` — полный порядок всех живых образов, включая скрытые,
   через `crudFiles/u`, с проверкой результата.

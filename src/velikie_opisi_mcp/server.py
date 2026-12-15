@@ -287,12 +287,12 @@ def admin_update(entity: Entity, rows: list[dict], params: dict[str, Any] | None
     return api().ajax(CRUD[entity], {**(params or {}), "crud": "u"}, rows=rows)
 
 
-CaseTrashId = Annotated[int, Field(strict=True, gt=0, le=0xffffffff)]
-CaseTrashIds = Annotated[list[CaseTrashId], Field(min_length=1, max_length=500)]
+TrashId = Annotated[int, Field(strict=True, gt=0, le=0xffffffff)]
+TrashIds = Annotated[list[TrashId], Field(min_length=1, max_length=500)]
 
 
 @app.tool(annotations=READ)
-def preview_case_trash(inventory_id: CaseTrashId, case_ids: CaseTrashIds) -> dict:
+def preview_case_trash(inventory_id: TrashId, case_ids: TrashIds) -> dict:
     """Показать точный список дел указанной описи для перемещения в корзину.
     Покажите оператору список и дождитесь его явного согласия перед удалением нескольких дел.
     Предпросмотр и preview_token сами по себе не дают такого согласия.
@@ -305,8 +305,8 @@ def preview_case_trash(inventory_id: CaseTrashId, case_ids: CaseTrashIds) -> dic
 
 
 @app.tool(annotations=IMPORT)
-def trash_cases(inventory_id: CaseTrashId, case_ids: CaseTrashIds, preview_token: str | None = None,
-                confirmed_case_ids: CaseTrashIds | None = None) -> dict:
+def trash_cases(inventory_id: TrashId, case_ids: TrashIds, preview_token: str | None = None,
+                confirmed_case_ids: TrashIds | None = None) -> dict:
     """Переместить дела указанной описи в штатную корзину сайта. Только по поручению пользователя.
     Одно дело передайте как case_ids с одним точным ID. Если оно уже в корзине, вернётся changed=false.
     Для нескольких дел получите preview_case_trash, покажите оператору опись и конкретные дела и
@@ -977,6 +977,28 @@ def trash_inventory_images(image_ids: list[int], preview_token: str) -> dict:
     """
     return _inventory_assembly({"action": "apply", "operation": "trash_images", "preview_token": preview_token},
         [{"id": image_id} for image_id in image_ids])
+
+
+@app.tool(annotations=READ)
+def preview_document_image_trash(document_id: TrashId, image_ids: TrashIds) -> dict:
+    """Куратору: показать выбранные обработанные образы документа, их исходники и половины.
+    Возвращает препятствия, прогноз количества оставшихся образов и одноразовый preview_token
+    на 15 минут, если план допустим. Для точного списка смотрите affected.images.
+    Покажите оператору список и получите согласие перед перемещением в корзину.
+    """
+    return _inventory_assembly({"action": "preview", "operation": "trash_images", "dtype": 1,
+        "document_id": document_id, "image_ids": image_ids})
+
+
+@app.tool(annotations=IMPORT)
+def trash_document_images(document_id: TrashId, image_ids: TrashIds, preview_token: str) -> dict:
+    """По поручению оператора переместить выбранные образы документа в штатную корзину.
+    Передайте ID документа, ID образов в порядке из preview_document_image_trash и его ключ.
+    Сайт повторно проверяет права, записи, задания и распознавание. Исходник сохраняется,
+    пока у него есть живая половина. При сбое связи сначала проверьте состояние.
+    """
+    return _inventory_assembly({"action": "apply", "operation": "trash_images", "dtype": 1,
+        "document_id": document_id, "preview_token": preview_token}, [{"id": image_id} for image_id in image_ids])
 
 
 @app.tool(annotations=IMPORT)

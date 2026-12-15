@@ -55,6 +55,20 @@ class InventoryAssemblyTests(unittest.TestCase):
         self.assertEqual(json.loads(self.requests[-1].content), [{"id": 101}, {"id": 102}])
         self.assertEqual(self.requests[-1].url.params["operation"], "trash_images")
 
+    def test_document_trash_binds_preview_and_apply_to_document_and_ids(self):
+        server.preview_document_image_trash(42, [102, 101])
+        preview = self.requests[-1]
+        server.trash_document_images(42, [102, 101], "document-preview")
+        apply = self.requests[-1]
+        for request in (preview, apply):
+            self.assertEqual(request.url.params["api_action"], "inventory_assembly")
+            self.assertEqual(request.url.params["operation"], "trash_images")
+            self.assertEqual(request.url.params["document_id"], "42")
+            self.assertEqual(request.url.params["dtype"], "1")
+        self.assertEqual(json.loads(parse_qs(preview.content.decode())["image_ids"][0]), [102, 101])
+        self.assertEqual(apply.url.params["preview_token"], "document-preview")
+        self.assertEqual(json.loads(apply.content), [{"id": 102}, {"id": 101}])
+
     def test_reorder_includes_hidden_halves_and_unique_contiguous_sort(self):
         server.reorder_inventory_images([102, 101, 201], "order-preview")
         self.assertEqual(json.loads(self.requests[-1].content), [
@@ -103,7 +117,8 @@ class PublicToolDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(login.input_schema.get("properties"))
                 self.assertFalse({"crudProfile", "userManage", "rotateMcpKey", "setApiKey"} & names)
                 self.assertTrue({"inspect_inventory_assembly", "preview_inventory_operation", "move_inventory_images",
-                    "merge_inventories", "trash_empty_inventory", "trash_inventory_images", "reorder_inventory_images"} <= names)
+                    "merge_inventories", "trash_empty_inventory", "trash_inventory_images", "reorder_inventory_images",
+                    "preview_document_image_trash", "trash_document_images"} <= names)
                 submit = next(tool for tool in listed.tools if tool.name == "inventory_recognition_submit")
                 self.assertIn("results_file", submit.input_schema["properties"])
                 results = submit.input_schema["properties"]["results"]["anyOf"][0]
