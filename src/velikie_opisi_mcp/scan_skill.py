@@ -6,7 +6,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 SCAN_SKILL = "velikie-opisi-scans"
-SCAN_SKILL_FILES = ("SKILL.md", "references/site-operations.md", "references/metric-books.md")
+SCAN_SKILL_FILES = (
+    "SKILL.md",
+    "references/site-operations.md",
+    "references/metric-books.md",
+    "references/inventory-recognition-system-prompt.md",
+)
 RECEIPT = ".velikie-opisi-mcp.json"
 
 

@@ -42,4 +42,5 @@ velikie_opisi_mcp = ["ocr_monitor.html"]
 "share/velikie-opisi-mcp/skills/velikie-opisi-scans/references" = [
     "skills/velikie-opisi-scans/references/site-operations.md",
     "skills/velikie-opisi-scans/references/metric-books.md",
+    "skills/velikie-opisi-scans/references/inventory-recognition-system-prompt.md",
 ]

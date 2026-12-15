@@ -58,6 +58,16 @@ class ScanSkillInstallTests(unittest.TestCase):
             self.assertIn(term, guide)
         self.assertEqual(sum(line.startswith("[МК dtid=") for line in guide.splitlines()), 3)
 
+    def test_installs_the_recognition_prompt_linked_from_the_scan_skill(self):
+        destination = self.home / SCAN_SKILL
+        edits = scan_skill_edits(destination, asset)
+        self.apply(edits)
+        reference = "references/inventory-recognition-system-prompt.md"
+        self.assertIn(f"({reference})", (destination / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertEqual(
+            (destination / reference).read_text(encoding="utf-8"), asset(f"{SCAN_SKILL}/{reference}")
+        )
+
     def test_preserves_personal_codex_copy_and_uses_claude_profile_override(self):
         codex = self.home / "codex-config"
         claude = self.home / "claude-config"
