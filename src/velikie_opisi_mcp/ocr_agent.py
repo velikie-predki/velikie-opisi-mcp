@@ -291,8 +291,37 @@ class Agent:
 
 
 @contextmanager
+def agent_workspace():
+    directory = tempfile.TemporaryDirectory(prefix="vo-ocr-")
+    root = Path(directory.name)
+    try:
+        yield directory.name
+    finally:
+        try:
+            directory.cleanup()
+        except OSError as exc:
+            # A Windows child can briefly retain the CLI's working directory after exit.
+            # Only retry rmdir on the empty root, never suppress failures deleting files.
+            if getattr(exc, "winerror", None) != 32 or not exc.filename or Path(exc.filename) != root:
+                raise
+            for delay in (.1, .3, 1):
+                time.sleep(delay)
+                try:
+                    root.rmdir()
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError as retry:
+                    if getattr(retry, "winerror", None) != 32:
+                        raise
+            else:
+                if any(root.iterdir()):
+                    raise
+
+
+@contextmanager
 def isolated(model, effort):
-    with tempfile.TemporaryDirectory(prefix="vo-ocr-") as folder:
+    with agent_workspace() as folder:
         profile = Path(folder) / ".agents" / "agents" / "book-ocr.md"
         profile.parent.mkdir(parents=True)
         profile.write_text(PROFILE, encoding="utf-8")

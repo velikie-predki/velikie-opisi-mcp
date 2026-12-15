@@ -31,6 +31,34 @@ def agent():
 
 
 class AgentTests(unittest.TestCase):
+    def test_busy_empty_workspace_does_not_interrupt_review(self):
+        with TemporaryDirectory() as folder, patch.object(ocr.tempfile, "TemporaryDirectory") as factory, \
+                patch.object(ocr.time, "sleep"), patch.object(Path, "rmdir") as remove:
+            factory.return_value.name = folder
+            busy = PermissionError(13, "busy", folder)
+            busy.winerror = 32
+            factory.return_value.cleanup.side_effect = busy
+            remove.side_effect = [busy, None]
+            with ocr.agent_workspace() as cwd:
+                self.assertEqual(cwd, folder)
+            self.assertEqual(remove.call_count, 2)
+            remove.side_effect = busy
+            with self.assertRaisesRegex(ValueError, "original"):
+                with ocr.agent_workspace():
+                    raise ValueError("original")
+            (Path(folder) / "file").touch()
+            with self.assertRaises(PermissionError):
+                with ocr.agent_workspace():
+                    pass
+
+    def test_workspace_keeps_other_cleanup_errors(self):
+        with patch.object(ocr.tempfile, "TemporaryDirectory") as factory:
+            factory.return_value.name = "folder"
+            factory.return_value.cleanup.side_effect = PermissionError(13, "denied", "folder")
+            with self.assertRaises(PermissionError):
+                with ocr.agent_workspace():
+                    pass
+
     def test_media_limit_counts_decoded_bytes_over_all_turns_before_sending(self):
         self.assertEqual(ocr.MAX_INLINE_MEDIA, 25165824)
         worker = object.__new__(ocr.Agent)
