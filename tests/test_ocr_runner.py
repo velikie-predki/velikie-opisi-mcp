@@ -83,6 +83,45 @@ def agent():
 
 
 class AgentTests(unittest.TestCase):
+    def test_punctuation_for_saved_tree_and_text_prompts_only_in_documents(self):
+        for dtype, schema in [(1, "parentNodeId"), (1, {"fields": ["text"]}), (0, None)]:
+            worker = agent()
+            ocr.recognize(worker, dict(page(), dtype=dtype, document_schema=schema,
+                                        prompt="Исправляй только пунктуацию."))
+            sent = worker.ask.call_args.args[0][0]["text"]
+            self.assertEqual("уезд, Поповская волость, село" in sent, dtype == 1)
+            for rule in ("Сохраняй авторскую пунктуацию.", "Орфографию, пунктуацию и регистр букв НЕ меняй"):
+                ocr.recognize(worker, dict(page(), dtype=dtype, document_schema=schema, prompt=rule))
+                sent = worker.ask.call_args.args[0][0]["text"]
+                self.assertIn(rule, sent)
+                self.assertNotIn("Поповская волость", sent)
+                self.assertNotIn("Точки на конце поля", sent)
+
+    def test_saved_metric_prompt_without_schema(self):
+        worker = agent()
+        prompt = "Расшифруй метрическую книгу. dtid=1. Об умерших. Сохрани сокращения и переносы строк в блоках."
+        ocr.recognize(worker, dict(page(), dtype=1, prompt=prompt))
+        sent = worker.ask.call_args.args[0][0]["text"]
+        self.assertNotIn("переносы строк в блоках", sent)
+        self.assertIn("Общую надпись повтори", sent)
+        self.assertIn("поперёк листа", sent)
+        for term in ("1об.-2", "пореформенная", "дополнительно", "именительном падеже", "«крестьянина»"):
+            self.assertIn(term, sent)
+
+    def test_only_indexed_document_fields_get_line_break_cleanup(self):
+        row = {"fdiid": 30, "dtid": 5, "f4": "Алексан-\nдра", "fields": {"f7": "Ива-\r\n  нова",
+               "f8": "Нижне-\nЛомовский", "f9": "Ростов-\nна-Дону", "f10": "И. П. Петров"}}
+        for dtype, schema, indexed in [(1, "fields", True), (1, {"fields": ["text"]}, False), (0, None, False)]:
+            worker = agent()
+            worker.ask.return_value = json.dumps([row, {"fdiid": 31, "empty": True}])
+            result = ocr.recognize(worker, dict(page(), dtype=dtype, document_schema=schema))
+            actual = json.loads(result[0]["text"])[0]
+            self.assertEqual(actual["f4"], "Александра" if indexed else row["f4"])
+            self.assertEqual(actual["fields"]["f7"], "Иванова" if indexed else row["fields"]["f7"])
+            for name in ("f8", "f9", "f10"):
+                self.assertEqual(actual["fields"][name], row["fields"][name])
+            self.assertEqual("1об.-2" in worker.ask.call_args.args[0][0]["text"], indexed)
+
     def test_prompt_deadline_stops_stream_and_discards_partial_output(self):
         worker = object.__new__(ocr.Agent)
         worker.process = Mock()

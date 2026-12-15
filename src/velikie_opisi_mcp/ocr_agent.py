@@ -437,6 +437,18 @@ def validate_rows(rows):
     return rows
 
 
+def _join_split_words(row):
+    """Only join explicit line-break hyphenation in indexed fields."""
+    fields = row.get("fields")
+    for values in (row, fields if isinstance(fields, dict) else {}):
+        for key, value in values.items():
+            if not isinstance(value, str) or not re.fullmatch(r"(?:f|col)?[1-9]\d*", str(key)):
+                continue
+            # Keep compound names such as Ростов-на-Дону and Нижне-Ломовский.
+            values[key] = re.sub(
+                r"(?<=[а-яёА-ЯЁ])[-\u00ad][ \t]*\r?\n[ \t]*(?![а-яё]+-)(?=[а-яё])", "", value)
+
+
 def recognize(agent, batch, report=None):
     targets = batch["target_image_ids"]
     ids = targets + ([batch["context_image_id"]] if batch.get("context_image_id") else [])
@@ -444,6 +456,41 @@ def recognize(agent, batch, report=None):
     if not targets or [s["image_id"] for s in scans] != ids or len(set(ids)) != len(ids):
         raise ValueError("Несоответствие списка сканов")
     prompt = batch["prompt"] + "\nНе вызывай инструменты. Учитывай нижние строки и приписки."
+    indexed = batch.get("dtype") == 1 and (
+        isinstance(batch.get("document_schema"), str) or "dtid=" in batch["prompt"])
+    original = ("Сохраняй авторскую пунктуацию" in prompt or "пунктуацию и регистр букв НЕ меняй" in prompt)
+    if batch.get("dtype") == 1 and not original and "разделяй запятыми уровни местности" not in prompt:
+        prompt += ("\nВо всём документе пунктуацию и пробелы всегда приводи к современной норме языка оригинала. "
+                   "В адресе разделяй запятыми уровни местности, даже если запятых не было. "
+                   "Пример «Саратовская губерния и уезд, Поповская волость, село Тряпячкино».")
+    if indexed:
+        prompt += ("\nПеред ответом сверь переносы слов и номера листов. "
+                   "Фрагмент с заполненными графами при утрате части листа не помечай пустым.")
+        if "1об.-2" not in prompt:
+            prompt += (" Для разворота с листом 2 справа пиши 1об.-2. Соедини слова, разорванные переносом. "
+                       "В полях места пиши «село Камышево» "
+                       "вместо «Села Камышева», в именительном падеже.")
+            if not original:
+                prompt += " Точки на конце поля оставь только у сокращений и инициалов."
+        # In-flight queues can still contain the previous compact server prompt.
+        metric = "Расшифруй метрическую книгу" in prompt or "[МК dtid=" in prompt
+        if metric and "Общую надпись повтори" not in prompt and re.search(
+                r"умерш|смерт|погреб|захорон|death|burial", prompt, re.I):
+            prompt += ("\nВ графе погребения собери слоги, растянутые поперёк листа или по высоте графы. "
+                       "Общую надпись повтори для всей группы или страницы, даже если ниже пусто. Причт и место "
+                       "учитывай отдельно до следующей смены. После явного исключения для одной записи "
+                       "верни прежнее общее значение. Пустую графу не домысливай.")
+        if metric and "«кр-на»" not in prompt:
+            prompt += ("\nИсключение для всех полей метрики. Раскрывай сокращения крестьянского сословия "
+                       "по контексту, включая варианты без дефиса. «кр-н» → «крестьянин», «кр-на» → "
+                       "«крестьянина», «кр-ка» → «крестьянка», «кр-не» → «крестьяне», "
+                       "«кр-нская девица» → «крестьянская девица».")
+        if metric and "пореформенную" not in prompt:
+            prompt = prompt.replace("Сохрани сокращения и переносы строк в блоках.", "Сохрани сокращения.")
+            prompt += ("\nДля метрик приоритет имеет пореформенная русская орфография (Сумскаго → Сумского, "
+                       "ея → ее). Сохраняй варианты собственных имён. Подписи причта под родителями перенеси "
+                       "к совершившим обряд. Одинаковых лиц не дублируй, отличающихся отметь «дополнительно». "
+                       "Если священник сам отец ребёнка, оставь его среди родителей.")
     if batch.get("retry"):
         prompt += "\nЗамечания приёмки по листам: " + json.dumps(batch["retry"], ensure_ascii=False)
     prompt += ("\nДля каждого читаемого основного листа без записей добавь отдельный объект "
@@ -488,6 +535,8 @@ def recognize(agent, batch, report=None):
         if row == {"fdiid": i, "empty": True}:
             blanks.add(i)
         else:
+            if indexed:
+                _join_split_words(row)
             groups[i].append(row)
     if len(targets) == 1 and not rows:
         blanks.add(targets[0])
