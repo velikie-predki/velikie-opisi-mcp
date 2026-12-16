@@ -361,7 +361,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
         record(conversation, action, count=len(pending))
     if launch:
         args = [sys.executable, "-m", "velikie_opisi_mcp.ocr_runner", conversation, action]
-        env = {**os.environ, **login_env} if site is not None or login_env else None
+        env = {key: value for key, value in {**os.environ, **login_env}.items() if value is not None}
         if site is not None:
             env["VO_URL"] = site
         proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

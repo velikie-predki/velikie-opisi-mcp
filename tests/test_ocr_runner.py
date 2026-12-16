@@ -41,6 +41,15 @@ class DesktopLoginTests(unittest.TestCase):
                 ocr.require_login(use_desktop=True)
         self.assertEqual(run.call_count, 2)
 
+    def test_rechecks_the_desktop_bus_without_ssh_session_markers(self):
+        key = "DBUS_SESSION_BUS_ADDRESS"
+        current = {"HOME": "test-home", key: "unix:path=desktop-bus", "SSH_CONNECTION": "example"}
+        with patch.object(ocr, "environment", return_value=current), \
+                patch.object(ocr, "desktop_bus_addresses", return_value=[current[key]]), \
+                patch.object(ocr, "login_status", side_effect=[False, True]) as status:
+            self.assertEqual(ocr.require_login(use_desktop=True), {key: current[key], "SSH_CONNECTION": None})
+        self.assertEqual(status.call_args.args[0], {"HOME": "test-home", key: current[key]})
+
     def test_discovers_only_own_graphical_antigravity(self):
         with TemporaryDirectory() as directory:
             proc = Path(directory)
@@ -424,6 +433,13 @@ class AgentTests(unittest.TestCase):
         with patch.dict("os.environ", {"VO_API_KEY":"", "GEMINI_API_KEY":"", "GOOGLE_APPLICATION_CREDENTIALS":""}):
             self.assertFalse(set(ocr.environment()) & {"VO_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"})
 
+    def test_unavailable_quota_with_valid_login_has_no_readings(self):
+        failure = subprocess.CompletedProcess([], 1, b"", b"Usage request failed")
+        with patch.object(ocr, "cli", return_value="agy"), \
+                patch.object(ocr.subprocess, "run", return_value=failure), \
+                patch.object(ocr, "login_status", return_value=True):
+            self.assertEqual(ocr.quotas(), {})
+
 
 class ControllerTests(unittest.TestCase):
     def setUp(self):
@@ -509,9 +525,10 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(runner.control("status", OWNER)["hold"], "auth")
 
         self.login.side_effect = None
-        self.login.return_value = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=desktop-bus"}
+        self.login.return_value = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=desktop-bus", "SSH_CONNECTION": None}
         self.request.return_value = dict(recognition_id=42)
-        result = server.inventory_recognition_queue("one", OWNER, [command], run_choice="continue", with_monitor=False)
+        with patch.dict(os.environ, {"SSH_CONNECTION": "example"}):
+            result = server.inventory_recognition_queue("one", OWNER, [command], run_choice="continue", with_monitor=False)
         self.assertTrue(result["started"])
         self.assertEqual(result["pending"], 2)
         self.assertEqual(result["current"]["batch_id"], "a" * 32)
@@ -519,6 +536,7 @@ class ControllerTests(unittest.TestCase):
         spawn.assert_called_once()
         self.assertEqual(spawn.call_args.args[0][-1], "one")
         self.assertEqual(spawn.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"], "unix:path=desktop-bus")
+        self.assertNotIn("SSH_CONNECTION", spawn.call_args.kwargs["env"])
 
     def test_monitor_labels_follow_the_object_without_becoming_ocr_arguments(self):
         self.controls()
@@ -894,6 +912,18 @@ class ControllerTests(unittest.TestCase):
         ocr.quotas.side_effect = [ocr.NetworkFailure("wait_cli"), quota, quota]
         runner.drive(OWNER)
         self.assertEqual(clock[0] - start, 30)
+        self.assertEqual(len(self.workers), 1)
+
+    def test_unavailable_quota_waits_before_requesting_the_batch(self):
+        self.enqueue("/recognize-inventory 11")
+        self.request.side_effect = [page(), dict(complete=True)]
+        quota = ocr.quotas()
+        ocr.quotas.side_effect = [{}, quota]
+        clock = self.fake_clock(lambda: self.request.assert_not_called())
+        clock[0] = int(clock[0])
+        start = clock[0]
+        runner.drive(OWNER, once=True)
+        self.assertEqual(clock[0] - start, queue.RECHECK)
         self.assertEqual(len(self.workers), 1)
 
     def test_lost_receipt_uses_checkpoint(self):

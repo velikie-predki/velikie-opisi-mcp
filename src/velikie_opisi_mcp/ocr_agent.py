@@ -122,13 +122,16 @@ def require_login(*, use_desktop=False):
         return {}
     if use_desktop:
         key = "DBUS_SESSION_BUS_ADDRESS"
-        checked = {env.get(key)}
+        ssh = {name for name in ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY") if name in env}
+        desktop_env = {name: value for name, value in env.items() if name not in ssh}
+        # The CLI treats an SSH shell as headless even with the desktop keyring bus.
+        checked = set() if ssh else {env.get(key)}
         for address in desktop_bus_addresses():
             if address in checked:
                 continue
             checked.add(address)
-            if login_status({**env, key: address}):
-                return {key: address}
+            if login_status({**desktop_env, key: address}):
+                return {key: address, **dict.fromkeys(ssh)}
     raise LoginRequired("auth")
 
 
@@ -160,7 +163,7 @@ def quotas():
         if issue:
             raise NetworkFailure(issue)
         require_login()
-        raise RuntimeError("Не удалось получить квоты подписки Antigravity CLI.")
+        return {}
     readings = {}
     for line in json.loads(result.stdout)["response"].splitlines():
         cells = line.split("\t")
