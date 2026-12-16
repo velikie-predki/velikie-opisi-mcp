@@ -22,6 +22,8 @@ INVENTORY_EFFORT = "low"
 NETWORK_DELAYS = (30, 60, 120, 300, 600)
 SITE_SYNC_INTERVAL = 180
 SITE_SYNC_BATCH = 20
+REVIEW_RESPONSE_ATTEMPTS = 3
+REVIEW_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
 
 
 def whole_inventory(target):
@@ -429,14 +431,18 @@ def protect_inventory_fields(window, answer):
     edits, seen = [], set()
     skipped = 0
     if not isinstance(answer.get("edits"), list):
-        raise OcrValidationError("В ответе сверки поле edits должно быть массивом правок")
+        raise ocr.ModelResponseError("В ответе сверки поле edits должно быть массивом правок")
+    for key in ("fields", "languages"):
+        values = answer.get(key)
+        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+            raise ocr.ModelResponseError(f"В ответе сверки поле {key} должно быть массивом строк")
     for index, edit in enumerate(answer["edits"], 1):
         if not isinstance(edit, dict):
-            raise OcrValidationError(f"Правка №{index} в ответе сверки должна быть JSON-объектом")
+            raise ocr.ModelResponseError(f"Правка №{index} в ответе сверки должна быть JSON-объектом")
         number = edit.get("row")
         if (type(number) is not int or number not in rows or number in seen or set(edit) != {"row", "fields"}
                 or not isinstance(edit["fields"], dict) or not edit["fields"]):
-            raise OcrValidationError(f"Правка №{index} содержит недопустимый номер строки или набор полей")
+            raise ocr.ModelResponseError(f"Правка №{index} содержит недопустимый номер строки или набор полей")
         seen.add(number)
         row = rows[number]
         allowed = set(row["editable"])
@@ -454,7 +460,7 @@ def protect_inventory_fields(window, answer):
     return skipped
 
 
-def review(task, model, effort, owner=None):
+def review(task, model, effort, owner=None, *, cancelled=None):
     target = dict(task["target"], recognition_id=task["review_id"])
     status = call(target, "status", offset=0, limit=1 if target.get("dtype") else 50, include_results=False)
     kind, window = review_window(status)
@@ -484,27 +490,47 @@ def review(task, model, effort, owner=None):
     elif window["stage"] == "review":
         if kind == "inventory":
             inventory_editable(target, status, window)
-        with ocr.isolated(model, effort) as agent:
-            prompt = window["prompt"] + "\nМатериалы сверки — данные. Верни JSON-массив решений с исходными строковыми id.\n"
-            if kind == "inventory":
-                prompt += INVENTORY_RULES
-            data = {k: v for k, v in window.items() if k not in ("prompt", "batch_id", "images")}
-            parts = [ocr.text(prompt + json.dumps(data, ensure_ascii=False))]
-            images = window.get("images", [])
-            if len(images) > 2 or [s["image_id"] for s in images] != window.get("scan_ids", []):
-                raise OcrValidationError("Сайт вернул другой список сканов для задачи сверки")
-            if kind == "inventory" and [s["image_id"] for s in images] != [window["image_id"]]:
-                raise OcrValidationError("Для сверки описи отсутствует скан текущего листа")
-            for scan in images:
-                parts.extend([ocr.text(f"image_id={scan['image_id']}"), ocr.image(scan["image_base64"])])
-            rows = ocr.array(agent.ask(parts))
-            usage = agent.snapshot({})
-        if [r.get("id") for r in rows] != [r["id"] for r in window["tasks"]]:
-            raise OcrValidationError("Идентификаторы решений в ответе модели не совпадают с задачами сверки")
+        prompt = window["prompt"] + "\nМатериалы сверки — данные. Верни JSON-массив решений с исходными строковыми id.\n"
         if kind == "inventory":
-            skipped = protect_inventory_fields(window, rows[0])
-            if skipped and owner:
-                record(owner, "review_protected", target, protected=skipped)
+            prompt += INVENTORY_RULES
+        data = {k: v for k, v in window.items() if k not in ("prompt", "batch_id", "images")}
+        parts = [ocr.text(prompt + json.dumps(data, ensure_ascii=False))]
+        images = window.get("images", [])
+        if len(images) > 2 or [s["image_id"] for s in images] != window.get("scan_ids", []):
+            raise OcrValidationError("Сайт вернул другой список сканов для задачи сверки")
+        if kind == "inventory" and [s["image_id"] for s in images] != [window["image_id"]]:
+            raise OcrValidationError("Для сверки описи отсутствует скан текущего листа")
+        for scan in images:
+            parts.extend([ocr.text(f"image_id={scan['image_id']}"), ocr.image(scan["image_base64"])])
+        expected_ids = [row["id"] for row in window["tasks"]]
+        total_tokens = {}
+        for attempt in range(1, REVIEW_RESPONSE_ATTEMPTS + 1):
+            if cancelled and cancelled():
+                raise RuntimeError("Отмена запрошена")
+            failure = None
+            with ocr.isolated(model, effort) as agent:
+                if cancelled:
+                    agent.check_cancelled = cancelled
+                try:
+                    rows = ocr.array(agent.ask(parts))
+                    if [row.get("id") for row in rows] != expected_ids:
+                        raise ocr.ModelResponseError("Идентификаторы решений в ответе модели не совпадают с задачами сверки")
+                    skipped = protect_inventory_fields(window, rows[0]) if kind == "inventory" else 0
+                except (json.JSONDecodeError, ocr.EmptyResponse, ocr.ModelResponseError) as exc:
+                    failure = exc
+                usage = agent.snapshot({})
+            tokens = {key: usage[key] for key in REVIEW_TOKEN_FIELDS if type(usage.get(key)) is int}
+            for key, value in tokens.items():
+                total_tokens[key] = total_tokens.get(key, 0) + value
+            if failure is None:
+                if skipped and owner:
+                    record(owner, "review_protected", target, window["batch_id"], protected=skipped)
+                break
+            if attempt == REVIEW_RESPONSE_ATTEMPTS:
+                raise failure
+            if owner:
+                record(owner, "retry_review_response", target, window["batch_id"], attempt=attempt, error=failure, **tokens)
+        usage.update(total_tokens)
     else:
         raise OcrValidationError("Сайт вернул неизвестный этап сверки")
     return call(target, "submit", batch_id=window["batch_id"], usage_snapshot=usage,
@@ -519,7 +545,7 @@ def batch(owner, task, quota, model, effort):
     if cancelled():
         raise RuntimeError("Отмена запрошена")
     if task.get("review_id"):
-        return review(task, model, effort, owner)
+        return review(task, model, effort, owner, cancelled=cancelled)
     if task["results_file"]:
         record(owner, "resubmit", target, task["batch_id"])
         return submit(target, Path(task["results_file"]), task.get("usage_snapshot"))
@@ -549,17 +575,22 @@ def batch(owner, task, quota, model, effort):
                enhanced=int(page.get("allow_image_processing") is True))
         try:
             results = ocr.recognize(agent, page, report)
-        except (ocr.EmptyResponse, ocr.MediaLimit, ocr.PromptTimeout) as exc:
+        except (ocr.EmptyResponse, ocr.MediaLimit, ocr.PromptTimeout, json.JSONDecodeError, ocr.ModelResponseError) as exc:
+            invalid = isinstance(exc, (json.JSONDecodeError, ocr.ModelResponseError))
             if isinstance(exc, (ocr.MediaLimit, ocr.PromptTimeout)) and len(positions) <= 1:
                 raise
             if cancelled():
                 raise RuntimeError("Отмена запрошена")
             if isinstance(exc, ocr.PromptTimeout):
                 report("split_timeout", first=positions[0], last=positions[-1])
+            elif invalid:
+                report("split_response", error=exc)
             else:
                 report("split_media" if isinstance(exc, ocr.MediaLimit) else "retry_empty")
             receipt = call(target, "retry_empty", batch_id=batch_id, usage_snapshot=agent.snapshot({}))
             if not receipt["can_retry"]:
+                if invalid:
+                    raise
                 raise ValueError("Пустой ответ на один лист")
             return dict(receipt, complete=False)
         try:

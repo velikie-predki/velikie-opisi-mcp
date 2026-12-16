@@ -180,6 +180,10 @@ class InvalidPrompt(RuntimeError):
     """ACP rejected the parameters before streaming an answer."""
 
 
+class ModelResponseError(OcrValidationError):
+    """The model answered, but the payload does not match the current OCR task."""
+
+
 class Agent:
     def __init__(self, process):
         self.process = process
@@ -424,6 +428,7 @@ def image(data):
 
 
 def decode(raw):
+    raw = raw.strip().removeprefix("\ufeff").lstrip()
     match = re.fullmatch(r"\x60{3}(?:json)?\s*(.*?)\s*\x60{3}", raw, re.S | re.I)
     return json.loads(match[1] if match else raw)
 
@@ -434,7 +439,7 @@ def array(raw):
 
 def validate_rows(rows):
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-        raise OcrValidationError("Модель должна вернуть JSON-массив объектов с записями")
+        raise ModelResponseError("Модель должна вернуть JSON-массив объектов с записями")
     return rows
 
 
@@ -547,9 +552,9 @@ def recognize(agent, batch, report=None):
     for number, row in enumerate(validate_rows(rows), 1):
         i = row.get("fdiid")
         if type(i) is not int:
-            raise OcrValidationError(f"В записи №{number} отсутствует целочисленный fdiid")
+            raise ModelResponseError(f"В записи №{number} отсутствует целочисленный fdiid")
         if i not in groups:
-            raise OcrValidationError(f"Запись №{number} ссылается на лист вне текущей пачки")
+            raise ModelResponseError(f"Запись №{number} ссылается на лист вне текущей пачки")
         if row == {"fdiid": i, "empty": True}:
             blanks.add(i)
         else:
@@ -566,5 +571,5 @@ def recognize(agent, batch, report=None):
             problems.append(f"Лист fdiid={i} отмечен пустым и содержит записи")
     if problems:
         extra = f". Ещё листов с ошибками — {len(problems)-5}" if len(problems) > 5 else ""
-        raise OcrValidationError(". ".join(problems[:5]) + extra)
+        raise ModelResponseError(". ".join(problems[:5]) + extra)
     return [dict(image_id=i, empty=not values, text=json.dumps(values, ensure_ascii=False)) for i, values in groups.items()]

@@ -823,6 +823,22 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual([e for e in events if e in ("split_timeout", "wait_prompt", "prompt_retry")],
                          ["split_timeout", "wait_prompt", "prompt_retry"])
 
+    def test_bad_ocr_json_splits_the_issued_batch_without_submitting_partial_rows(self):
+        self.enqueue("/recognize-inventory 11 recognition_id=51")
+        smaller = dict(page(), recognition_id=51, batch_id="b"*32,
+                       images=page()["images"][:1], target_image_ids=[30], context_image_id=None)
+        self.request.side_effect = [dict(page(), recognition_id=51),
+                                    dict(recognition_id=51, can_retry=True, next_limit=1),
+                                    smaller, dict(complete=True, recognition_id=51)]
+        error = json.JSONDecodeError("Invalid JSON", "partial rows", 0)
+        with patch.object(ocr, "recognize", side_effect=[error, [dict(image_id=30, empty=True, text="[]")]]):
+            runner.drive(OWNER)
+        calls = [call.args[0] for call in self.request.call_args_list]
+        self.assertEqual([call["action"] for call in calls], ["exchange", "retry_empty", "exchange", "submit"])
+        self.assertEqual({call["recognition_id"] for call in calls}, {51})
+        self.assertEqual(calls[-1]["batch_id"], "b"*32)
+        self.assertIn("Некорректный JSON", " ".join(e["detail"] for e in ocr_monitor.events(OWNER)))
+
     def test_site_retry_exact_submit_and_reset_after_recovery(self):
         self.enqueue("/recognize-inventory 11")
         failed = server.ConnectionFailed("private")
@@ -933,6 +949,45 @@ class ControllerTests(unittest.TestCase):
         submission = self.request.call_args.args[0]
         self.assertEqual((submission["recognition_id"], submission["batch_id"], submission["jid"]), (11, "e"*32, 72))
         self.assertEqual(submission["results"][0]["image_id"], 2)
+
+    def test_review_retries_malformed_or_mismatched_answers_in_fresh_sessions(self):
+        task = dict(review_id=11, target=dict(inventory_id=3, dtype=0))
+        window = dict(stage="review", prompt="Review", tasks=[dict(id="25")], batch_id="a"*32, image_id=2,
+                      scan_ids=[2], images=[dict(image_id=2, image_base64="image")])
+        self.request.side_effect = [dict(inventory_review=window, recognition_id=11),
+                                    dict(recognition_id=11, inventory_review_pending=True)]
+        workers = [agent() for _ in range(3)]
+        replies = ('Response unavailable', '[{"id":"24"}]',
+                   '\ufeff[{"id":"25","edits":[],"fields":[],"languages":["RU"],"manual":0}]')
+        for index, (worker, reply) in enumerate(zip(workers, replies), 1):
+            worker.ask.return_value = reply
+            worker.snapshot.return_value = dict(input_tokens=10 * index, output_tokens=index)
+        with patch.object(ocr, "isolated", side_effect=[nullcontext(worker) for worker in workers]) as isolated:
+            receipt = runner.review(task, runner.DEFAULT_MODEL, "low", OWNER)
+        self.assertTrue(runner.review_pending(receipt))
+        self.assertEqual(isolated.call_count, 3)
+        self.assertTrue(all(worker.ask.call_args.args[0][-1] == ocr.image("image") for worker in workers))
+        self.assertEqual([c.args[0]["action"] for c in self.request.call_args_list], ["status", "submit"])
+        submitted = self.request.call_args.args[0]
+        self.assertEqual(submitted["batch_id"], "a"*32)
+        self.assertEqual(submitted["usage_snapshot"], dict(input_tokens=60, output_tokens=6))
+        errors = [event for event in ocr_monitor.events(OWNER) if event["kind"] == "error"]
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all(event["batch"] == "a"*32 for event in errors))
+
+    def test_review_stops_after_three_bad_answers_without_submitting(self):
+        task = dict(review_id=11, target=dict(inventory_id=3, dtype=1))
+        window = dict(stage="review", prompt="Review", tasks=[dict(id="0")], batch_id="a"*32, image_id=2)
+        self.request.return_value = dict(document_review=window, recognition_id=11)
+        workers = [agent() for _ in range(3)]
+        for worker in workers:
+            worker.ask.return_value = '{"id":'
+        with patch.object(ocr, "isolated", side_effect=[nullcontext(worker) for worker in workers]) as isolated:
+            with self.assertRaises(json.JSONDecodeError):
+                runner.review(task, runner.DEFAULT_MODEL, "low", OWNER)
+        self.assertEqual(isolated.call_count, 3)
+        self.request.assert_called_once()
+        self.assertEqual(self.request.call_args.args[0]["action"], "status")
 
     def test_inventory_review_legacy_hidden_translations_and_monitor(self):
         task = dict(review_id=11, target=dict(inventory_id=3, dtype=0))

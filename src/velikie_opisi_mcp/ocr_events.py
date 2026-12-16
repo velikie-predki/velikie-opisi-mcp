@@ -25,6 +25,8 @@ STAGES = {
     "wait_site": "Нет связи с сайтом · ожидаем повтор",
     "network_retry": "Повтор после сбоя связи",
     "retry_empty": "Пустой ответ или превышен лимит", "save": "Результат сохранён",
+    "split_response": "Ответ отклонён · уменьшаем пачку",
+    "retry_review_response": "Ответ сверки отклонён · повтор в чистом сеансе",
     "submit": "Сдача на сайт", "resubmit": "Повторная сдача файла", "review": "Проверка результата",
     "review_inventory": "Сверка описи", "review_document": "Проверка документа", "review_tree": "Проверка дерева",
     "review_protected": "Пропущены изменения защищённых полей",
@@ -39,7 +41,7 @@ REASONS = {
     "auth": "Проверьте вход в Antigravity CLI", "cli": "Ошибка Antigravity CLI",
     "invalid_prompt": "Antigravity CLI отклонил параметры запроса (−32602)",
     "media_limit": "Изображения одного задания превышают лимит CLI в 24 МиБ",
-    "empty": "Пустой ответ на один лист", "invalid": "Проверка данных не пройдена",
+    "empty": "Пустой или обрезанный ответ модели", "invalid": "Проверка данных не пройдена",
     "site": "Сайт отклонил запрос", "system": "Ошибка локального процесса",
     "other": "Подробности в состоянии очереди MCP",
 }
@@ -64,6 +66,8 @@ def reason(error):
         return "invalid_prompt"
     if value.startswith("Повторный отказ приёмки"):
         return "rejected"
+    if type(error).__name__ == "EmptyResponse":
+        return "empty"
     if "Недоступна подписка" in value:
         return "auth"
     if "Пустой ответ на один лист" in value:
@@ -86,6 +90,8 @@ def reason(error):
 def error_detail(error):
     if isinstance(error, OcrValidationError):
         return str(error)[:360]
+    if type(error).__name__ == "EmptyResponse" and str(error) in ("Пустой ответ", "Ответ оборвался по лимиту"):
+        return str(error)
     if isinstance(error, json.JSONDecodeError):
         return f"Некорректный JSON (строка {error.lineno}, столбец {error.colno})"
     if isinstance(error, OSError) and error.errno is not None:
