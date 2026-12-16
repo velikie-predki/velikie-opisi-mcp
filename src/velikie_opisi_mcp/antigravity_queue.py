@@ -144,7 +144,7 @@ def enqueue(state: dict, jobs: list[dict]) -> int:
         return (target["inventory_id"], target["dtype"], target.get("jid"), target.get("recognition_id"))
 
     existing = {identity(j["target"]) for j in state["jobs"]}
-    first = len(state["jobs"]) if job(state) is None else None
+    first = len(state["jobs"]) if job(state) is None and deferred_job(state) is None else None
     count = 0
     for target in jobs:
         key = identity(target)
@@ -159,7 +159,15 @@ def enqueue(state: dict, jobs: list[dict]) -> int:
 
 
 def job(state: dict) -> dict | None:
-    return next((item for item in state["jobs"] if not item["done"]), None)
+    return next((item for item in state["jobs"] if not item["done"] and not item.get("deferred")), None)
+
+
+def deferred_job(state: dict) -> dict | None:
+    return next((item for item in state["jobs"] if not item["done"] and item.get("deferred")), None)
+
+
+def job_view(item: dict) -> dict:
+    return {key: value for key, value in item.items() if key != "review_checkpoint"}
 
 
 def reset_timestamp(value: object) -> float:
@@ -220,18 +228,19 @@ def quota_wait(state, retry_at, reset_at, readings=None):
 def claim(state: dict, now: float, current: dict) -> dict:
     target = job(state)
     if not target:
-        return {"state": "empty", "completed": len(state["jobs"])}
+        return {"state": "empty", "completed": sum(item["done"] for item in state["jobs"])}
     if state["hold"]:
         return {"state": "paused", "reason": state["hold"]}
+    claimed = job_view(target)
     if state["active"]:
-        return {"state": "busy", **state["active"], **target}
-    blocked = quota_gate(state, now, current)
+        return {"state": "busy", **state["active"], **claimed}
+    blocked = None if target.get("review_checkpoint") else quota_gate(state, now, current)
     if blocked:
         state["next_check_at"] = blocked["retry_at"]
         return blocked
     state.pop("next_check_at", None)
     active = state["active"] = {"ticket": uuid.uuid4().hex, "started_at": int(now), "worker": None}
-    return {"state": "ready", **active, **target, "results_file": checkpoint(target)}
+    return {"state": "ready", **active, **claimed, "results_file": checkpoint(target)}
 
 
 def results_path(target: dict) -> Path | None:
@@ -438,8 +447,10 @@ def main() -> None:
             current = app_quota() if job(state) and not state["active"] and not state["hold"] else {}
             result = claim(state, time.time(), current)
         elif action == "status":
-            result = {"active": state["active"], "hold": state["hold"], "current": job(state),
+            current = job(state) or deferred_job(state)
+            result = {"active": state["active"], "hold": state["hold"], "current": job_view(current) if current else None,
                       "pending": sum(not j["done"] for j in state["jobs"]), "completed": sum(j["done"] for j in state["jobs"]),
+                      "deferred": sum(not j["done"] and bool(j.get("deferred")) for j in state["jobs"]),
                       "blocked_until": int(state.get("blocked_until", 0)), "next_check_at": state.get("next_check_at")}
         elif action == "work":
             if len(args) != 1:
@@ -448,7 +459,7 @@ def main() -> None:
             if state["hold"]:
                 result = {"state": "paused", "reason": state["hold"]}
             else:
-                result = {"state": "ready", **current, "results_file": checkpoint(current)}
+                result = {"state": "ready", **job_view(current), "results_file": checkpoint(current)}
         elif action == "batch":
             if len(args) != 2 or not BATCH.fullmatch(args[1]):
                 parser.error("Expected TICKET BATCH_ID")

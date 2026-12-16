@@ -14,7 +14,7 @@ import time
 import uuid
 
 from . import antigravity_queue as queue, ocr_agent as ocr
-from .ocr_events import OcrValidationError, record, reason, quota_levels, run_for_batch, target_name
+from .ocr_events import OcrValidationError, error_detail, record, reason, quota_levels, run_for_batch, target_name
 from .ocr_monitor import MonitorStartError, launch as launch_monitor
 
 DEFAULT_MODEL = "gemini-4-carbon"
@@ -22,7 +22,7 @@ INVENTORY_EFFORT = "low"
 NETWORK_DELAYS = (30, 60, 120, 300, 600)
 SITE_SYNC_INTERVAL = 180
 SITE_SYNC_BATCH = 20
-REVIEW_RESPONSE_ATTEMPTS = 3
+REVIEW_RESPONSE_ATTEMPTS = 5
 REVIEW_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
 
 
@@ -139,7 +139,7 @@ def cancel_current(owner, client, recognition_id):
         for item in state["jobs"]:
             if item.get("cancelled") and item["target"].get("recognition_id") == recognition_id:
                 return item["receipt"]
-        item = queue.job(state)
+        item = queue.job(state) or queue.deferred_job(state)
         if not item or bind_saved_run(owner, item)["recognition_id"] != recognition_id:
             raise ValueError("Указанный запуск не является текущим в этой очереди")
         target = item["target"].copy()
@@ -153,9 +153,11 @@ def cancel_current(owner, client, recognition_id):
     with queue.session(owner) as state:
         if state.get("cancelling") != recognition_id:
             return receipt
-        item = queue.job(state)
+        item = queue.job(state) or queue.deferred_job(state)
         item.update(done=True, cancelled=cancelled, receipt=receipt)
-        hold = "paused_by_user" if queue.job(state) else ("cancelled" if cancelled else None)
+        item.pop("review_checkpoint", None)
+        item.pop("deferred", None)
+        hold = "paused_by_user" if queue.job(state) or queue.deferred_job(state) else ("cancelled" if cancelled else None)
         state.update(active=None, last_receipt=receipt, hold=hold)
         state.pop("cancelling")
         state.pop("next_check_at", None)
@@ -189,18 +191,20 @@ def reconcile_cancelled(owner, client):
         if receipt.get("cancelled") is not True:
             continue
         with queue.session(owner) as state:
-            current = queue.job(state)
+            current = queue.job(state) or queue.deferred_job(state)
             item = next((item for item in state["jobs"] if not item["done"] and item["target"] == target), None)
             if state.get("site") != client.site or item is None:
                 continue
             path = queue.results_path(item)
             item.update(done=True, cancelled=True, receipt=receipt)
+            item.pop("review_checkpoint", None)
+            item.pop("deferred", None)
             if item is current:
                 state.update(active=None, last_receipt=receipt)
                 if state.get("cancelling") == target["recognition_id"]:
                     state.pop("cancelling")
                     state["hold"] = "paused_by_user"
-                if not queue.job(state):
+                if not queue.job(state) and not queue.deferred_job(state):
                     state["hold"] = "cancelled"
         if item is current:
             record(owner, "cancel", target, recognized=receipt.get("recognized"), total=receipt.get("total"))
@@ -252,7 +256,17 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
             return cancel_current(conversation, client, recognition_id)
         if action == "reconcile":
             return reconcile_cancelled(conversation, client)
-        login_env = ocr.require_login(use_desktop=True) if action in ("one", "resume") else {}
+        login_env = {}
+        if action in ("one", "resume"):
+            saved_review = False
+            if action == "resume":
+                with queue.session(conversation) as state:
+                    saved_review = bool((queue.job(state) or {}).get("review_checkpoint"))
+            try:
+                login_env = ocr.require_login(use_desktop=True)
+            except (OSError, RuntimeError):
+                if not saved_review:
+                    raise
         if tasks:
             with queue.session(conversation) as state:
                 if state.get("site", site) != site:
@@ -303,18 +317,25 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
                 whole_inventory(j["target"]) for j in state["jobs"] if not j["done"]):
             state["effort"] = effort = INVENTORY_EFFORT
         if action == "resume":
-            if not queue.job(state):
+            deferred = queue.deferred_job(state) if not queue.job(state) else None
+            if not queue.job(state) and deferred is None:
                 raise ValueError("В очереди нет незавершённых запусков")
             for item in state["jobs"]:
-                if not item["done"]:
+                if not item["done"] and (not item.get("deferred") or item is deferred):
                     bind_saved_run(conversation, item)
             if effort and state.get("effort") and effort != state["effort"]:
                 return dict(conversation=conversation, started=False, choice_required=True,
                             commands=[command_for(j["target"]) for j in state["jobs"] if not j["done"]],
                             question="Вы изменили effort. Продолжить этот запуск или начать новый?")
+            if deferred is not None:
+                deferred.pop("deferred", None)
+                if failures := deferred.get("review_failures"):
+                    failures["attempts"] = 0
             state["hold"] = None
-        if action in ("start", "one", "resume") and queue.job(state) and not state["hold"]:
-            ocr.cli()
+        runnable = queue.job(state)
+        if action in ("start", "one", "resume") and runnable and not state["hold"]:
+            if not runnable.get("review_checkpoint"):
+                ocr.cli()
             if not state["active"]:
                 if model:
                     state["model"] = model
@@ -322,11 +343,14 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
                     state["effort"] = effort
             launch = True
         pending = [j for j in state["jobs"] if not j["done"]]
-        current = queue.job(state)
-        if current and action == "status":
-            current = dict(current, target=current["target"].copy())
-            bind_saved_run(conversation, current, required=False)
+        current = runnable or queue.deferred_job(state)
+        if current:
+            current = queue.job_view(current)
+            if action == "status":
+                current["target"] = current["target"].copy()
+                bind_saved_run(conversation, current, required=False)
         result = dict(conversation=conversation, pending=len(pending), completed=len(state["jobs"]) - len(pending),
+                      deferred=sum(bool(item.get("deferred")) for item in pending),
                       hold=state["hold"], active=state["active"], retry_at=state.get("next_check_at"),
                       current=current, last_receipt=state.get("last_receipt"))
         if state.get("quota_wait"):
@@ -460,14 +484,20 @@ def protect_inventory_fields(window, answer):
     return skipped
 
 
+class ReviewAttemptsExhausted(RuntimeError):
+    def __init__(self, progress):
+        super().__init__("Не удалось получить корректный ответ сверки")
+        self.progress = progress
+
+
 def review(task, model, effort, owner=None, *, cancelled=None):
     target = dict(task["target"], recognition_id=task["review_id"])
     status = call(target, "status", offset=0, limit=1 if target.get("dtype") else 50, include_results=False)
     kind, window = review_window(status)
     if not window or status.get("requires_restart"):
         raise OcrValidationError("Сайт не предоставил доступную сверку для сохранённого распознавания")
+    batch_id = window.get("batch_id")
     if owner:
-        batch_id = window.get("batch_id")
         if task.get("ticket") and isinstance(batch_id, str) and queue.BATCH.fullmatch(batch_id):
             with queue.session(owner) as state:
                 queue.active_job(state, task["ticket"])
@@ -475,6 +505,8 @@ def review(task, model, effort, owner=None, *, cancelled=None):
         record(owner, "review_" + kind, target, batch_id)
     if window["stage"] == "done":
         return {**status, f"{kind}_review_summary": window["summary"]}
+    if not isinstance(batch_id, str) or not queue.BATCH.fullmatch(batch_id):
+        raise OcrValidationError("Сайт вернул неверный идентификатор задачи сверки")
     if window["stage"] == "preview":
         summary = window["summary"]
         expected = {
@@ -503,8 +535,14 @@ def review(task, model, effort, owner=None, *, cancelled=None):
         for scan in images:
             parts.extend([ocr.text(f"image_id={scan['image_id']}"), ocr.image(scan["image_base64"])])
         expected_ids = [row["id"] for row in window["tasks"]]
-        total_tokens = {}
-        for attempt in range(1, REVIEW_RESPONSE_ATTEMPTS + 1):
+        progress = task.get("review_failures") or {}
+        if progress.get("batch_id") != batch_id:
+            progress = {}
+        done_attempts = progress.get("attempts", 0)
+        if done_attempts >= REVIEW_RESPONSE_ATTEMPTS:
+            raise ReviewAttemptsExhausted(progress)
+        total_tokens = dict(progress.get("tokens", {}))
+        for attempt in range(done_attempts + 1, REVIEW_RESPONSE_ATTEMPTS + 1):
             if cancelled and cancelled():
                 raise RuntimeError("Отмена запрошена")
             failure = None
@@ -524,17 +562,33 @@ def review(task, model, effort, owner=None, *, cancelled=None):
                 total_tokens[key] = total_tokens.get(key, 0) + value
             if failure is None:
                 if skipped and owner:
-                    record(owner, "review_protected", target, window["batch_id"], protected=skipped)
+                    record(owner, "review_protected", target, batch_id, protected=skipped)
                 break
+            progress = {"batch_id": batch_id, "attempts": attempt, "tokens": total_tokens,
+                        "issue": reason(failure), "detail": error_detail(failure)}
+            if owner and task.get("ticket"):
+                with queue.session(owner) as state:
+                    if state.get("cancelling"):
+                        raise RuntimeError("Отмена запрошена")
+                    queue.active_job(state, task["ticket"])["review_failures"] = progress
             if attempt == REVIEW_RESPONSE_ATTEMPTS:
-                raise failure
+                raise ReviewAttemptsExhausted(progress) from failure
             if owner:
-                record(owner, "retry_review_response", target, window["batch_id"], attempt=attempt, error=failure, **tokens)
+                record(owner, "retry_review_response", target, batch_id, attempt=attempt, error=failure, **tokens)
         usage.update(total_tokens)
     else:
         raise OcrValidationError("Сайт вернул неизвестный этап сверки")
-    return call(target, "submit", batch_id=window["batch_id"], usage_snapshot=usage,
-                results=[dict(image_id=window["image_id"], text=json.dumps(rows, ensure_ascii=False), empty=False)])
+    submission = dict(batch_id=batch_id, usage_snapshot=usage,
+                      results=[dict(image_id=window["image_id"], text=json.dumps(rows, ensure_ascii=False), empty=False)])
+    if owner and task.get("ticket"):
+        with queue.session(owner) as state:
+            if state.get("cancelling"):
+                raise RuntimeError("Отмена запрошена")
+            current = queue.active_job(state, task["ticket"])
+            current["review_checkpoint"] = submission
+            current.pop("review_failures", None)
+        record(owner, "save_review", target, batch_id, **{key: usage.get(key) for key in REVIEW_TOKEN_FIELDS})
+    return call(target, "submit", **submission)
 
 
 def batch(owner, task, quota, model, effort):
@@ -545,6 +599,14 @@ def batch(owner, task, quota, model, effort):
     if cancelled():
         raise RuntimeError("Отмена запрошена")
     if task.get("review_id"):
+        with queue.session(owner) as state:
+            saved_review = queue.active_job(state, task["ticket"]).get("review_checkpoint")
+            if saved_review:
+                state["active"]["review_batch_id"] = saved_review["batch_id"]
+        if saved_review:
+            target = dict(target, recognition_id=task["review_id"])
+            record(owner, "resubmit_review", target, saved_review["batch_id"])
+            return call(target, "submit", **saved_review)
         return review(task, model, effort, owner, cancelled=cancelled)
     if task["results_file"]:
         record(owner, "resubmit", target, task["batch_id"])
@@ -611,6 +673,10 @@ def accept(owner, ticket, receipt):
             return
         current = queue.active_job(state, ticket)
         path = queue.results_path(current)
+        if saved_review := current.get("review_checkpoint"):
+            if receipt.get("batch_id") != saved_review["batch_id"]:
+                raise OcrValidationError("Сайт не подтвердил приёмку сохранённой задачи сверки")
+            current.pop("review_checkpoint")
         measured = (current.pop("usage_snapshot", None) or {}).get("quota", {})
         current["receipt"] = state["last_receipt"] = receipt
         if review_pending(receipt):
@@ -672,7 +738,8 @@ def drive(owner, once=False):
     quota_failures = model_failures = 0
     while True:
         with queue.session(owner) as state:
-            if state["hold"] or not queue.job(state):
+            item = queue.job(state)
+            if state["hold"] or not item:
                 return
             active = state["active"]
             if active:
@@ -681,21 +748,26 @@ def drive(owner, once=False):
                 queue.finish(state, active["ticket"], "recover", time.time())
                 record(owner, "recover")
             delay = state.get("next_check_at", 0) - time.time()
-        if delay > 0:
+            resubmitting_review = bool(item.get("review_checkpoint"))
+        if delay > 0 and not resubmitting_review:
             time.sleep(min(5, delay))
             continue
-        record(owner, "quota")
-        try:
-            quota = ocr.quotas()
-        except ocr.NetworkFailure as exc:
-            quota_failures += 1
+        quota = {}
+        if not resubmitting_review:
+            record(owner, "quota")
             try:
-                network_wait(owner, str(exc), quota_failures)
-            except WaitStopped:
-                return
-            continue
+                quota = ocr.quotas()
+            except ocr.NetworkFailure as exc:
+                quota_failures += 1
+                try:
+                    network_wait(owner, str(exc), quota_failures)
+                except WaitStopped:
+                    return
+                continue
         quota_failures = 0
         with queue.session(owner) as state:
+            if resubmitting_review and not (queue.job(state) or {}).get("review_checkpoint"):
+                continue
             task = queue.claim(state, time.time(), quota)
             if task["state"] == "waiting":
                 record(owner, task["reason"], retry_at=task["retry_at"], **quota_levels(quota))
@@ -717,6 +789,22 @@ def drive(owner, once=False):
             finally:
                 server.recognition_wait.reset(callback)
             accept(owner, task["ticket"], receipt)
+            model_failures = 0
+            if once:
+                return
+        except ReviewAttemptsExhausted as exc:
+            with queue.session(owner) as state:
+                if state.get("cancelling") or (state["active"] or {}).get("ticket") != task["ticket"]:
+                    return
+                item = queue.active_job(state, task["ticket"])
+                now = time.time()
+                queue.finish(state, task["ticket"], "recover", now)
+                item["deferred"] = True
+                state["last_batch_at"] = now
+            failed = exc.progress
+            error = OcrValidationError(failed["detail"]) if failed.get("detail") else None
+            record(owner, "review_deferred", target, failed["batch_id"], issue=failed["issue"],
+                   error=error, attempt=failed["attempts"])
             model_failures = 0
             if once:
                 return

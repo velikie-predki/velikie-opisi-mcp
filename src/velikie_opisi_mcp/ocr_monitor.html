@@ -130,14 +130,15 @@ function show(data){
   else if(q.retry>now&&!q.hold)notes.push((q.quota_waiting?'Проверка квоты через ':'Проверка через ')+duration(q.retry-now));
   if(q.batch)notes.push('Пачка '+q.batch);
   if(q.login_required)notes.push('Для входа на машине монитора выполните agy login --no-browser');
+  if(q.deferred)notes.push('Отложено объектов '+q.deferred);
   notes.push('Очередь '+q.owner);
   $('info').textContent=notes.join('  ·  ');
  }
  controls();
- const kinds={errors:['error','retry','retry_empty','fallback','recover','resubmit','quota_exhausted','quota_unavailable',
+ const kinds={errors:['error','retry','retry_empty','fallback','recover','resubmit','resubmit_review','quota_exhausted','quota_unavailable',
    'wait_dns','wait_cli','wait_site','network_retry','wait_prompt','prompt_retry','split_timeout',
    'split_details','split_media','limit_details'],
-   usage:['save','agent','quota','quota_low','usage_settling','quota_exhausted','quota_unavailable'],
+   usage:['save','save_review','agent','quota','quota_low','usage_settling','quota_exhausted','quota_unavailable'],
    zoom:['render','details','fallback','split_details','split_media','limit_details']};
  const filter=kinds[$('filter').value],events=data.events.filter(e=>!filter||filter.includes(e.kind));
  const key=JSON.stringify([picker.value,$('filter').value,events.map(e=>[e.id,e.name,e.accepted_later_at])]);

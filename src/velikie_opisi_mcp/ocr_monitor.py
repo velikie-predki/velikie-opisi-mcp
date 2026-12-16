@@ -124,7 +124,9 @@ def events(owner="", after=0, limit=250, *, labels=None):
 
 def describe_queue(owner, state, last):
     jobs = state.get("jobs", [])
-    current = queue.job(state)
+    runnable = queue.job(state)
+    current = runnable or queue.deferred_job(state)
+    deferred = sum(not item["done"] and bool(item.get("deferred")) for item in jobs)
     active = state.get("active") or {}
     item = current or (jobs[-1] if jobs else {})
     target = item.get("target") or {}
@@ -150,6 +152,8 @@ def describe_queue(owner, state, last):
         status = "Пауза · " + REASONS[reason(hold)]
     elif not current:
         status = "Завершено"
+    elif not runnable:
+        status = "Отложено · можно возобновить сверку"
     elif interrupted:
         status = "Воркер остановлен · можно возобновить"
     elif quota_wait:
@@ -176,14 +180,14 @@ def describe_queue(owner, state, last):
                 run=target.get("recognition_id") or
                 data.get("recognition_id") or receipt.get("recognition_id"), status=status, hold=bool(hold),
                 login_required=reason(hold) == "auth", current_run=current_run,
-                can_pause=bool(current and not hold and not cancelling and not interrupted),
+                can_pause=bool(runnable and not hold and not cancelling and not interrupted),
                 can_resume=bool(current and not cancelling and (interrupted or stage == "stop"
-                                or (not active and (hold or (stage == "cancel" and worker is not True))))),
+                                or (not active and (hold or ((not runnable or stage == "cancel") and worker is not True))))),
                 can_cancel=type(current_run) is int and current_run > 0,
                 active=bool(active) and not interrupted, started=active.get("started_at"), retry=retry, batch=item.get("batch_id"),
                 quota_waiting=bool(quota_wait), quota_reset_at=(quota_wait or {}).get("reset_at"),
                 updated=max(ts, active.get("started_at", 0), int(state.get("last_batch_at") or 0)),
-                count=len(jobs), done=sum(bool(j["done"]) for j in jobs),
+                count=len(jobs), done=sum(bool(j["done"]) for j in jobs), deferred=deferred,
                 recognized=progress.get("recognized"), total=progress.get("total"), rows=receipt.get("result_rows"),
                 incoming=usage.get("input_tokens"), outgoing=usage.get("output_tokens"),
                 short=remaining(short), short_reset_at=short.get("reset"),
@@ -267,7 +271,7 @@ def queue_action(owner, action, run):
     if not rows:
         return 404, {"message": "Очередь не найдена."}
     state = json.loads(rows[0][0])
-    if not queue.job(state):
+    if not queue.job(state) and (action == "pause" or not queue.deferred_job(state)):
         return 409, {"message": "В очереди нет незавершённых запусков."}
     site = site_url(state.get("site") or os.environ.get("VO_URL", DEFAULT_URL))
     profile = queue_profile(site) if action != "pause" else None
@@ -305,7 +309,8 @@ def start_site_sync(conversation=None):
                     if stop.is_set():
                         return
                     state = json.loads(raw)
-                    if not queue.job(state) or not state.get("site") or time.time() < state.get("next_site_sync", 0):
+                    if ((not queue.job(state) and not queue.deferred_job(state)) or not state.get("site")
+                            or time.time() < state.get("next_site_sync", 0)):
                         continue
                     site = site_url(state["site"])
                     if profile := queue_profile(site):

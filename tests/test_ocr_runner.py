@@ -975,19 +975,83 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(len(errors), 2)
         self.assertTrue(all(event["batch"] == "a"*32 for event in errors))
 
-    def test_review_stops_after_three_bad_answers_without_submitting(self):
+    def test_review_exhausts_five_bad_answers_without_submitting(self):
         task = dict(review_id=11, target=dict(inventory_id=3, dtype=1))
         window = dict(stage="review", prompt="Review", tasks=[dict(id="0")], batch_id="a"*32, image_id=2)
         self.request.return_value = dict(document_review=window, recognition_id=11)
-        workers = [agent() for _ in range(3)]
+        workers = [agent() for _ in range(5)]
         for worker in workers:
             worker.ask.return_value = '{"id":'
         with patch.object(ocr, "isolated", side_effect=[nullcontext(worker) for worker in workers]) as isolated:
-            with self.assertRaises(json.JSONDecodeError):
+            with self.assertRaises(runner.ReviewAttemptsExhausted) as exhausted:
                 runner.review(task, runner.DEFAULT_MODEL, "low", OWNER)
-        self.assertEqual(isolated.call_count, 3)
+        self.assertEqual(exhausted.exception.progress["attempts"], 5)
+        self.assertEqual(isolated.call_count, 5)
         self.request.assert_called_once()
         self.assertEqual(self.request.call_args.args[0]["action"], "status")
+
+    def test_review_defers_only_the_failing_inventory_and_resumes_it_explicitly(self):
+        spawn = self.controls()
+        self.enqueue("/recognize-inventory 30 recognition_id=51\n/recognize-inventory 31 recognition_id=52")
+        with queue.session(OWNER) as state:
+            state["site"] = "test"
+            first = queue.job(state)
+            first["review_id"] = 51
+            first["review_failures"] = {"batch_id":"a"*32, "attempts":4, "tokens":{}, "issue":"response"}
+        window = dict(stage="review", prompt="Review", tasks=[dict(id="25")], batch_id="a"*32, image_id=2,
+                      scan_ids=[2], images=[dict(image_id=2, image_base64="scan")])
+        self.request.side_effect = [dict(inventory_review=window, recognition_id=51),
+                                    dict(page(), recognition_id=52), dict(complete=True, recognition_id=52)]
+        bad, good = agent(), agent()
+        bad.ask.return_value = 'broken JSON'
+        with patch.object(ocr, "isolated", side_effect=[nullcontext(bad), nullcontext(good)]):
+            runner.drive(OWNER)
+        self.assertEqual([c.args[0]["recognition_id"] for c in self.request.call_args_list], [51, 52, 52])
+        summary = ocr_monitor.snapshot(OWNER, scoped=True)["queues"][0]
+        self.assertEqual((summary["done"], summary["deferred"], summary["current_run"]), (1, 1, 51))
+        self.assertTrue(summary["can_resume"])
+        with queue.session(OWNER) as state:
+            self.assertIsNone(queue.job(state))
+            self.assertEqual(queue.deferred_job(state)["review_failures"]["attempts"], 5)
+        result = runner.control("resume", OWNER, link_monitor=False)
+        self.assertTrue(result["started"])
+        self.assertEqual(result["current"]["target"]["recognition_id"], 51)
+        self.assertEqual(result["current"]["review_failures"]["attempts"], 0)
+        spawn.assert_called_once()
+
+    def test_interrupted_review_submission_replays_checkpoint_without_model_or_quota(self):
+        spawn = self.controls()
+        self.enqueue("/recognize-inventory 30 recognition_id=51")
+        with queue.session(OWNER) as state:
+            state["site"] = "test"
+            queue.job(state)["review_id"] = 51
+            task = queue.claim(state, runner.time.time(), ocr.quotas())
+            state["active"]["controller"] = True
+        window = dict(stage="review", prompt="Review", tasks=[dict(id="25")], batch_id="a"*32, image_id=2,
+                      scan_ids=[2], images=[dict(image_id=2, image_base64="scan")])
+        worker = agent()
+        worker.ask.return_value = '[{"id":"25","edits":[],"fields":[],"languages":["RU"],"manual":0}]'
+        with patch.object(ocr, "isolated", return_value=nullcontext(worker)), patch.object(
+                runner, "call", side_effect=[dict(inventory_review=window), OSError("offline")]) as api:
+            with self.assertRaises(OSError):
+                runner.batch(OWNER, task, {}, runner.DEFAULT_MODEL, "low")
+            original = api.call_args
+        with queue.session(OWNER) as state:
+            self.assertEqual(queue.job(state)["review_checkpoint"]["batch_id"], "a"*32)
+        self.login.side_effect = ocr.LoginRequired("auth")
+        resumed = runner.control("resume", OWNER, link_monitor=False)
+        self.assertTrue(resumed["started"])
+        self.assertNotIn("review_checkpoint", resumed["current"])
+        spawn.assert_called_once()
+        with patch.object(ocr, "isolated") as isolated, patch.object(ocr, "quotas") as quotas, patch.object(
+                runner, "call", return_value=dict(complete=True, recognition_id=51, batch_id="a"*32)) as api:
+            runner.drive(OWNER)
+        isolated.assert_not_called()
+        quotas.assert_not_called()
+        self.assertEqual(api.call_args, original)
+        with queue.session(OWNER) as state:
+            self.assertTrue(state["jobs"][0]["done"])
+            self.assertNotIn("review_checkpoint", state["jobs"][0])
 
     def test_inventory_review_legacy_hidden_translations_and_monitor(self):
         task = dict(review_id=11, target=dict(inventory_id=3, dtype=0))

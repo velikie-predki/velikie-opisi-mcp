@@ -25,11 +25,16 @@ def initialize(db):
 
 def enqueue(db, conversation, jobs):
     completed = [item["receipt"] for item in jobs if not item.get("cancelled")
+                 and not item.get("deferred")
                  and (item.get("receipt") or {}).get("complete") is True
                  and not any(item["receipt"].get(f"{kind}_review_pending") for kind in ("inventory", "document", "tree"))]
-    if not completed:
+    deferred = sum(bool(item.get("deferred")) for item in jobs)
+    if not completed and not deferred:
         return False
-    summary = [f"Очередь распознавания завершена. Обработано объектов: {len(completed)}"]
+    status = "В очереди остались отложенные объекты" if deferred else "Очередь распознавания завершена"
+    summary = [f"{status}. Обработано объектов: {len(completed)}"]
+    if deferred:
+        summary.append(f"отложено: {deferred}")
     for key, label in (("recognized", "листов"), ("result_rows", "строк")):
         counts = [receipt.get(key) for receipt in completed]
         if all(type(count) is int and count >= 0 for count in counts):
