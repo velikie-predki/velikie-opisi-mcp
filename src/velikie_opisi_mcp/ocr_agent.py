@@ -15,6 +15,7 @@ import time
 from contextlib import contextmanager
 
 from .antigravity_usage import transcript_snapshot, valid_conversation
+from .ocr_events import OcrValidationError
 
 # Budget the full base64 payload sent to ACP, including earlier images in the conversation.
 MAX_INLINE_MEDIA = 24 * 1024 * 1024
@@ -264,7 +265,7 @@ class Agent:
         created = self.request("session/new", {"cwd": cwd, "mcpServers": []})
         self.id = created["sessionId"]
         if not valid_conversation(self.id):
-            raise ValueError("Invalid CLI session")
+            raise OcrValidationError("CLI не вернул корректный идентификатор сеанса")
         config = created
         for name, value in (("model", model), ("thought_level", effort)):
             if value:
@@ -433,7 +434,7 @@ def array(raw):
 
 def validate_rows(rows):
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-        raise ValueError("Ожидался массив записей")
+        raise OcrValidationError("Модель должна вернуть JSON-массив объектов с записями")
     return rows
 
 
@@ -462,7 +463,7 @@ def recognize(agent, batch, report=None):
     ids = targets + ([batch["context_image_id"]] if batch.get("context_image_id") else [])
     scans = batch["images"]
     if not targets or [s["image_id"] for s in scans] != ids or len(set(ids)) != len(ids):
-        raise ValueError("Несоответствие списка сканов")
+        raise OcrValidationError("Список полученных сканов не совпадает со списком листов пачки")
     prompt = batch["prompt"] + "\nНе вызывай инструменты. Учитывай нижние строки и приписки."
     indexed = batch.get("dtype") == 1 and (
         isinstance(batch.get("document_schema"), str) or "dtid=" in batch["prompt"])
@@ -543,10 +544,12 @@ def recognize(agent, batch, report=None):
             raise EmptyResponse("CLI отклонил запрос с фрагментами") from None
     groups = {i: [] for i in targets}
     blanks = set()
-    for row in validate_rows(rows):
+    for number, row in enumerate(validate_rows(rows), 1):
         i = row.get("fdiid")
-        if type(i) is not int or i not in groups:
-            raise ValueError("Лишняя запись или неверный fdiid")
+        if type(i) is not int:
+            raise OcrValidationError(f"В записи №{number} отсутствует целочисленный fdiid")
+        if i not in groups:
+            raise OcrValidationError(f"Запись №{number} ссылается на лист вне текущей пачки")
         if row == {"fdiid": i, "empty": True}:
             blanks.add(i)
         else:
@@ -555,6 +558,13 @@ def recognize(agent, batch, report=None):
             groups[i].append(row)
     if len(targets) == 1 and not rows:
         blanks.add(targets[0])
-    if any(bool(values) == (i in blanks) for i, values in groups.items()):
-        raise ValueError("Пропущен лист или противоречивая отметка пустого листа")
+    problems = []
+    for i, values in groups.items():
+        if not values and i not in blanks:
+            problems.append(f"Нет результата для листа fdiid={i}")
+        elif values and i in blanks:
+            problems.append(f"Лист fdiid={i} отмечен пустым и содержит записи")
+    if problems:
+        extra = f". Ещё листов с ошибками — {len(problems)-5}" if len(problems) > 5 else ""
+        raise OcrValidationError(". ".join(problems[:5]) + extra)
     return [dict(image_id=i, empty=not values, text=json.dumps(values, ensure_ascii=False)) for i, values in groups.items()]

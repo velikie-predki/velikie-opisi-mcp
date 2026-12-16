@@ -408,9 +408,16 @@ class AgentTests(unittest.TestCase):
 
     def test_missing_or_unexpected_sheet_is_not_silently_accepted(self):
         worker = agent()
-        for raw in ('[]', '[{"fdiid":30}]', '[{"fdiid":32}]', '{"text":"not rows"}'):
+        for raw, detail in (
+            ('[]', 'Нет результата для листа fdiid=30'),
+            ('[{"fdiid":30}]', 'Нет результата для листа fdiid=31'),
+            ('[{"fdiid":32}]', 'Запись №1 ссылается на лист вне текущей пачки'),
+            ('[{"fdiid":"30"}]', 'В записи №1 отсутствует целочисленный fdiid'),
+            ('[{"fdiid":30,"empty":true},{"fdiid":30}]', 'Лист fdiid=30 отмечен пустым и содержит записи'),
+            ('{"text":"not rows"}', 'Модель должна вернуть JSON-массив объектов с записями'),
+        ):
             worker.ask.return_value = raw
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ocr.OcrValidationError, detail):
                 ocr.recognize(worker, page())
 
     def test_environment(self):

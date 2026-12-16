@@ -85,6 +85,33 @@ class MonitorTests(unittest.TestCase):
         with patch.object(log, "log_file", return_value=queue.queue_file().parent / "absent" / "events"):
             log.record(OWNER, "worker")
 
+    def test_show_safe_validation_detail_without_logging_the_response(self):
+        target = {"inventory_id": 30, "recognition_id": 42}
+        log.record(OWNER, "error", target, "a" * 32, error=log.OcrValidationError("Нет результата для листа fdiid=5"))
+        log.record(OWNER, "error", target, "a" * 32, error=json.JSONDecodeError("invalid", "private content", 2))
+        log.record(OWNER, "error", target, "a" * 32, error=ValueError("private content"))
+        generic, invalid_json, validation = monitor.events(OWNER)
+        self.assertEqual(validation["detail"], "Нет результата для листа fdiid=5")
+        self.assertEqual(invalid_json["detail"], "Некорректный JSON (строка 1, столбец 3)")
+        self.assertEqual(generic["detail"], log.REASONS["invalid"])
+        self.assertNotIn(b"private content", log.log_file().read_bytes())
+
+    def test_mark_only_later_full_acceptance_for_the_same_batch_and_run(self):
+        target = {"inventory_id": 30, "recognition_id": 42}
+        batch = "a" * 32
+        log.record(OWNER, "accepted", target, batch, accepted=1)
+        log.record(OWNER, "error", target, batch, issue="invalid")
+        other_queue = OWNER[::-1]
+        log.record(other_queue, "complete", target, "b" * 32, accepted=1)
+        log.record(other_queue, "complete", dict(target, recognition_id=43), batch, accepted=1)
+        log.record(other_queue, "retry", target, batch, accepted=1, rejected=1)
+        log.record(other_queue, "complete", target, batch, accepted=0)
+        self.assertNotIn("accepted_later_at", monitor.events(OWNER, limit=1)[0])
+        with patch.object(log.time, "time", return_value=1_820_000_000):
+            log.record(other_queue, "review_next", target, batch, review_accepted=1)
+        event = monitor.events(OWNER, limit=1)[0]
+        self.assertEqual((event["kind"], event["accepted_later_at"]), ("error", 1_820_000_000))
+
     def test_manual_start_and_stop_only_controls_its_viewer(self):
         with queue.session(OWNER) as state:
             queue.enqueue(state, queue.targets("/recognize-inventory 30"))

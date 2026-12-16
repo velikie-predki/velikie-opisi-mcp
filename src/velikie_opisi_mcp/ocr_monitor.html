@@ -140,7 +140,7 @@ function show(data){
    usage:['save','agent','quota','quota_low','usage_settling','quota_exhausted','quota_unavailable'],
    zoom:['render','details','fallback','split_details','split_media','limit_details']};
  const filter=kinds[$('filter').value],events=data.events.filter(e=>!filter||filter.includes(e.kind));
- const key=JSON.stringify([picker.value,$('filter').value,events.map(e=>[e.id,e.name])]);
+ const key=JSON.stringify([picker.value,$('filter').value,events.map(e=>[e.id,e.name,e.accepted_later_at])]);
  if(key===last)return;
  last=key;
  const content=document.createDocumentFragment();
@@ -150,7 +150,12 @@ function show(data){
    name.append(node('small',e.owner.slice(0,8)));name.title=e.owner;
    stage.className=e.kind;
    if(e.batch){stage.append(node('small','Пачка '+e.batch.slice(0,8)));stage.title=e.batch}
-   tr.append(date,name,stage,node('td',e.detail||'—'));content.append(tr);
+   const detail=node('td',e.detail||'—');
+   if(e.accepted_later_at!=null){
+     const accepted=node('small','Эту пачку позже приняли · '+new Date(e.accepted_later_at*1000).toLocaleString('ru-RU'));
+     accepted.className='accepted';detail.append(accepted);
+   }
+   tr.append(date,name,stage,detail);content.append(tr);
  }
  $('rows').replaceChildren(content);
  $('empty').hidden=events.length>0;

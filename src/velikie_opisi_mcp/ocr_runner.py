@@ -14,7 +14,7 @@ import time
 import uuid
 
 from . import antigravity_queue as queue, ocr_agent as ocr
-from .ocr_events import record, reason, quota_levels, run_for_batch, target_name
+from .ocr_events import OcrValidationError, record, reason, quota_levels, run_for_batch, target_name
 from .ocr_monitor import MonitorStartError, launch as launch_monitor
 
 DEFAULT_MODEL = "gemini-4-carbon"
@@ -358,7 +358,7 @@ def call(target, action, **params):
 
 def checkpoint(owner, ticket, batch_id, results, usage):
     if not queue.BATCH.fullmatch(batch_id):
-        raise ValueError("Invalid batch ID")
+        raise OcrValidationError("Неверный идентификатор пачки при сохранении результата")
     with queue.session(owner) as state:
         if state.get("cancelling"):
             raise RuntimeError("Отмена запрошена")
@@ -366,7 +366,7 @@ def checkpoint(owner, ticket, batch_id, results, usage):
         current.update(batch_id=batch_id, usage_snapshot=usage)
         path = queue.results_path(current)
         if path.resolve() != path:
-            raise ValueError("Unexpected OCR result path")
+            raise OcrValidationError("Файл результата находится вне ожидаемого каталога пачки")
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
             json.dump(results, tmp, ensure_ascii=False, allow_nan=False)
@@ -403,17 +403,17 @@ def inventory_editable(target, status, window):
             break
         following = status.get("next_offset")
         if type(following) is not int or following <= offset:
-            raise ValueError("Не найден лист сверки описи")
+            raise OcrValidationError("Не найден лист сверки описи")
         offset = following
         status = call(target, "status", offset=offset, limit=50, include_results=False)
     result = call(target, "status", offset=sheet["position"] - 1, limit=1, include_results=True)
     saved = result["sheets"]
     if result.get("requires_restart") or len(saved) != 1 or saved[0]["image_id"] != window["image_id"]:
-        raise ValueError("Лист сверки описи изменился")
+        raise OcrValidationError("Лист сверки описи изменился")
     for row in rows:
         index = row["row"] - 1
         if not 0 <= index < len(saved[0]["rows"]):
-            raise ValueError("Строка сверки описи изменилась")
+            raise OcrValidationError("Строка сверки описи изменилась")
         old = saved[0]["rows"][index]
         keys = set(row["check"])
         if window["tasks"][0]["inspect_form"]:
@@ -428,11 +428,15 @@ def protect_inventory_fields(window, answer):
     rows = {row["row"]: row for row in window["tasks"][0].get("rows", [])}
     edits, seen = [], set()
     skipped = 0
-    for edit in answer["edits"]:
+    if not isinstance(answer.get("edits"), list):
+        raise OcrValidationError("В ответе сверки поле edits должно быть массивом правок")
+    for index, edit in enumerate(answer["edits"], 1):
+        if not isinstance(edit, dict):
+            raise OcrValidationError(f"Правка №{index} в ответе сверки должна быть JSON-объектом")
         number = edit.get("row")
         if (type(number) is not int or number not in rows or number in seen or set(edit) != {"row", "fields"}
                 or not isinstance(edit["fields"], dict) or not edit["fields"]):
-            raise ValueError("Некорректная строка сверки описи")
+            raise OcrValidationError(f"Правка №{index} содержит недопустимый номер строки или набор полей")
         seen.add(number)
         row = rows[number]
         allowed = set(row["editable"])
@@ -455,9 +459,14 @@ def review(task, model, effort, owner=None):
     status = call(target, "status", offset=0, limit=1 if target.get("dtype") else 50, include_results=False)
     kind, window = review_window(status)
     if not window or status.get("requires_restart"):
-        raise ValueError("Проверка распознавания недоступна")
+        raise OcrValidationError("Сайт не предоставил доступную сверку для сохранённого распознавания")
     if owner:
-        record(owner, "review_" + kind, target)
+        batch_id = window.get("batch_id")
+        if task.get("ticket") and isinstance(batch_id, str) and queue.BATCH.fullmatch(batch_id):
+            with queue.session(owner) as state:
+                queue.active_job(state, task["ticket"])
+                state["active"]["review_batch_id"] = batch_id
+        record(owner, "review_" + kind, target, batch_id)
     if window["stage"] == "done":
         return {**status, f"{kind}_review_summary": window["summary"]}
     if window["stage"] == "preview":
@@ -468,7 +477,7 @@ def review(task, model, effort, owner=None):
             "tree": lambda: 0 <= summary["manual"] <= summary["source_rows"] + summary["added"],
         }
         if (window["reviewed"] != window["total"] or summary["source_rows"] != status["result_rows"] or not expected[kind]()):
-            raise ValueError("Противоречие в предпросмотре распознавания")
+            raise OcrValidationError("Число строк или завершённых задач в предпросмотре сверки не сходится с результатом")
         rows = [{"action": "apply"}]
         with ocr.isolated(model, effort) as agent:
             usage = agent.snapshot({})
@@ -483,21 +492,21 @@ def review(task, model, effort, owner=None):
             parts = [ocr.text(prompt + json.dumps(data, ensure_ascii=False))]
             images = window.get("images", [])
             if len(images) > 2 or [s["image_id"] for s in images] != window.get("scan_ids", []):
-                raise ValueError("Список сканов проверки изменился")
+                raise OcrValidationError("Сайт вернул другой список сканов для задачи сверки")
             if kind == "inventory" and [s["image_id"] for s in images] != [window["image_id"]]:
-                raise ValueError("Для сверки описи нужен скан текущего листа")
+                raise OcrValidationError("Для сверки описи отсутствует скан текущего листа")
             for scan in images:
                 parts.extend([ocr.text(f"image_id={scan['image_id']}"), ocr.image(scan["image_base64"])])
             rows = ocr.array(agent.ask(parts))
             usage = agent.snapshot({})
         if [r.get("id") for r in rows] != [r["id"] for r in window["tasks"]]:
-            raise ValueError("Пропущены задачи проверки распознавания")
+            raise OcrValidationError("Идентификаторы решений в ответе модели не совпадают с задачами сверки")
         if kind == "inventory":
             skipped = protect_inventory_fields(window, rows[0])
             if skipped and owner:
                 record(owner, "review_protected", target, protected=skipped)
     else:
-        raise ValueError("Unknown review stage")
+        raise OcrValidationError("Сайт вернул неизвестный этап сверки")
     return call(target, "submit", batch_id=window["batch_id"], usage_snapshot=usage,
                 results=[dict(image_id=window["image_id"], text=json.dumps(rows, ensure_ascii=False), empty=False)])
 
@@ -523,7 +532,7 @@ def batch(owner, task, quota, model, effort):
             return page
         batch_id = page["batch_id"]
         if not queue.BATCH.fullmatch(batch_id):
-            raise ValueError("Invalid batch ID")
+            raise OcrValidationError("Сайт вернул неверный идентификатор пачки")
         with queue.session(owner) as state:
             current = queue.active_job(state, task["ticket"])
             current["batch_id"] = batch_id
@@ -581,6 +590,8 @@ def accept(owner, ticket, receipt):
         current["rejected"] = sorted(rejected)
         done = receipt["complete"] and not review_pending(receipt)
         elapsed = int(time.time() - state["active"]["started_at"])
+        batch_id = receipt.get("batch_id")
+        review_accepted = bool(batch_id and batch_id == state["active"].get("review_batch_id"))
         hold = state["hold"]
         now = time.time()
         queue.finish(state, ticket, "complete" if done else "more", now)
@@ -590,7 +601,7 @@ def accept(owner, ticket, receipt):
                 state["next_check_at"] = blocked["retry_at"]
     stage = ("complete" if done else "review_next" if review_pending(receipt) else
              "retry" if rejected or receipt.get("can_retry") else "accepted")
-    record(owner, stage, current["target"], receipt.get("batch_id"), seconds=elapsed,
+    record(owner, stage, current["target"], batch_id, seconds=elapsed, review_accepted=int(review_accepted),
            recognized=receipt.get("recognized"), total=receipt.get("total"), result_rows=receipt.get("result_rows"),
            accepted=len(receipt.get("accepted_image_ids", [])), rejected=len(rejected),
            recognition_id=receipt.get("recognition_id"), issue=reason(hold) if hold else None)
@@ -696,10 +707,11 @@ def drive(owner, once=False):
             with queue.session(owner) as state:
                 if state.get("cancelling") or (state["active"] or {}).get("ticket") != task["ticket"]:
                     return
-                batch_id = queue.active_job(state, task["ticket"]).get("batch_id")
+                item = queue.active_job(state, task["ticket"])
+                batch_id = state["active"].get("review_batch_id") or item.get("batch_id")
                 queue.finish(state, task["ticket"], "quota" if exhausted else "error", time.time(), detail)
             record(owner, "quota_exhausted" if exhausted else "error", task["target"], batch_id,
-                   issue=None if exhausted else reason(exc), retry_at=state.get("next_check_at"))
+                   error=None if exhausted else exc, retry_at=state.get("next_check_at"))
             if not exhausted or once:
                 return
 
@@ -725,7 +737,7 @@ def main(owner, action):
                     state.pop("next_check_at", None)
             drive(owner, action == "one")
         except Exception as exc:
-            record(owner, "error", issue=reason(exc))
+            record(owner, "error", error=exc)
             with queue.session(owner) as state:
                 state["hold"] = str(exc)[:500] or type(exc).__name__
         finally:

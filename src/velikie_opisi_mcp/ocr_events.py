@@ -45,7 +45,11 @@ REASONS = {
 }
 COUNTERS = {"count", "accepted", "rejected", "recognized", "total", "result_rows", "input_tokens",
             "output_tokens", "retry_at", "seconds", "recognition_id", "first", "last", "fragments",
-            "short", "weekly", "enhanced", "attempt", "protected"}
+            "short", "weekly", "enhanced", "attempt", "protected", "review_accepted"}
+
+
+class OcrValidationError(ValueError):
+    """A local validation message built from fixed text and operational identifiers."""
 
 
 def log_file():
@@ -68,6 +72,8 @@ def reason(error):
         return "timeout"
     if isinstance(error, json.JSONDecodeError):
         return "response"
+    if isinstance(error, OcrValidationError):
+        return "invalid"
     if "Antigravity" in value:
         return "cli"
     if isinstance(error, ValueError):
@@ -75,6 +81,16 @@ def reason(error):
     if isinstance(error, OSError):
         return "system"
     return {"ConnectionFailed": "connection", "ToolError": "site", "ApiError": "site"}.get(type(error).__name__, "other")
+
+
+def error_detail(error):
+    if isinstance(error, OcrValidationError):
+        return str(error)[:360]
+    if isinstance(error, json.JSONDecodeError):
+        return f"Некорректный JSON (строка {error.lineno}, столбец {error.colno})"
+    if isinstance(error, OSError) and error.errno is not None:
+        return f"Системная ошибка (код {error.errno})"
+    return None
 
 
 def quota_levels(quota):
@@ -113,7 +129,7 @@ def run_for_batch(owner, target, batch_id):
     return next(iter(ids), None)
 
 
-def record(owner, stage, target=None, batch_id=None, issue=None, **values):
+def record(owner, stage, target=None, batch_id=None, issue=None, *, error=None, **values):
     """A locked or unwritable log must never cause another submission or fail recognition."""
     if stage not in STAGES or not queue.valid_conversation(owner):
         return
@@ -124,6 +140,10 @@ def record(owner, stage, target=None, batch_id=None, issue=None, **values):
             data.setdefault("recognition_id", target["recognition_id"])
     if isinstance(batch_id, str) and queue.BATCH.fullmatch(batch_id):
         data["batch"] = batch_id
+    if error is not None:
+        issue = issue or reason(error)
+        if detail := error_detail(error):
+            data["error_detail"] = detail
     if issue in REASONS:
         data["issue"] = issue
     try:

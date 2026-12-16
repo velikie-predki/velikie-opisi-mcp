@@ -68,7 +68,9 @@ def describe(stage, data):
             parts.append(f"{label} {data[key]}{unit}")
     if data.get("retry_at"):
         parts.append("Проверка " + datetime.fromtimestamp(data["retry_at"]).strftime("%d.%m %H:%M:%S"))
-    if data.get("issue"):
+    if data.get("error_detail"):
+        parts.append(data["error_detail"])
+    elif data.get("issue"):
         parts.append(REASONS.get(data["issue"], REASONS["other"]))
     return " · ".join(parts)
 
@@ -76,6 +78,29 @@ def describe(stage, data):
 def monitor_name(name, labels):
     label = labels.get(name)
     return f"{name} · {label}" if label else name
+
+
+def mark_accepted_after_error(events):
+    errors = [event for event in events if event["kind"] == "error" and event["batch"]]
+    if not errors:
+        return
+    batches = sorted({event["batch"] for event in errors})
+    placeholders = ",".join("?" for _ in batches)
+    accepted = {}
+    for number, ts, batch, run in read(log_file(), f"""
+        SELECT id, ts, json_extract(data,'$.batch'), json_extract(data,'$.recognition_id')
+        FROM events WHERE id>? AND stage IN ('accepted','review_next','complete')
+          AND json_extract(data,'$.batch') IN ({placeholders})
+          AND coalesce(json_extract(data,'$.rejected'),0)=0
+          AND (json_extract(data,'$.accepted')>0 OR json_extract(data,'$.review_accepted')=1)
+        ORDER BY id
+        """, (min(event["id"] for event in errors), *batches)):
+        accepted.setdefault(batch, []).append((number, ts, run))
+    for event in errors:
+        for number, ts, run in accepted.get(event["batch"], []):
+            if number > event["id"] and (run is None or event["run"] is None or run == event["run"]):
+                event["accepted_later_at"] = ts
+                break
 
 
 def events(owner="", after=0, limit=250, *, labels=None):
@@ -93,6 +118,7 @@ def events(owner="", after=0, limit=250, *, labels=None):
                            detail=describe(stage, data), batch=data.get("batch"),
                            name=monitor_name(data.get("object"), labels.get(who, {})),
                            run=data.get("recognition_id")))
+    mark_accepted_after_error(result)
     return result
 
 
@@ -185,7 +211,9 @@ def tail(follow):
         for event in reversed(snapshot(after=cursor)["events"]):
             cursor = event["id"]
             date = datetime.fromtimestamp(event["ts"]).strftime("%d.%m.%Y %H:%M:%S")
-            print(date, event["owner"][:8], event["name"] or "", event["stage"], event["detail"], flush=True)
+            accepted = event.get("accepted_later_at")
+            later = "Пачка позднее принята в " + datetime.fromtimestamp(accepted).strftime("%d.%m.%Y %H:%M:%S") if accepted else ""
+            print(date, event["owner"][:8], event["name"] or "", event["stage"], event["detail"], later, flush=True)
         if not follow:
             return
         time.sleep(2)
