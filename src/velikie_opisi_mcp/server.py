@@ -532,7 +532,7 @@ async def _inventory_recognition(inventory_id: int, action: str, *, dtype: int =
 
 @app.tool(annotations=WRITE)
 def inventory_recognition_queue(
-    action: Literal["start", "one", "status", "pause", "resume", "cancel", "monitor"],
+    action: Literal["start", "one", "status", "pause", "resume", "cancel", "monitor", "reconcile"],
     conversation: Annotated[str, Field(pattern=r"^[a-fA-F0-9-]{36}$")] | None = None,
     commands: list[str] | None = None,
     effort: Literal["minimal", "low", "medium", "high", "xhigh", "max"] | None = None,
@@ -553,6 +553,7 @@ def inventory_recognition_queue(
     conversation для status, pause и resume. model применяется только к отдельным заданиям.
     Сразу выведите в чате monitor_url при started=true. Адрес доступен на машине очереди.
     monitor — получить новую ссылку на монитор указанной очереди.
+    reconcile — сверить ожидающие запуски с сайтом и учесть подтверждённые отмены в локальной очереди.
     При monitor_error запуск очереди сохраняется. Получите ссылку отдельным действием monitor.
     Если монитор уже открыт, with_monitor=false отключает выдачу новой ссылки.
     Если login_required=true, войдите в Antigravity CLI на машине очереди и повторите то же действие.

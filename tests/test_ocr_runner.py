@@ -516,6 +516,27 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(ocr_monitor.snapshot(OWNER, scoped=True)["queues"][0]["name"], "Опись №13 · Архив ф.5 оп.3")
         self.assertEqual(ocr_monitor.snapshot(OWNER, scoped=True)["events"][0]["name"], expected)
 
+    def test_reconcile_skips_only_confirmed_cancelled_runs_without_launching(self):
+        spawn = self.controls()
+        self.enqueue("/recognize-inventory 12 recognition_id=51\n/recognize-inventory 13 recognition_id=52\n"
+                     "/recognize-inventory 14 recognition_id=53")
+        with queue.session(OWNER) as state:
+            state.update(site="test", hold="paused_by_user")
+        self.request.side_effect = [dict(recognition_id=51, cancelled=True),
+                                    dict(recognition_id=52, complete=True),
+                                    dict(recognition_id=51, cancelled=True)]
+        self.assertEqual(runner.control("reconcile", OWNER), {"cancelled": [51]})
+        self.assertEqual(runner.control("reconcile", OWNER), {"cancelled": []})
+        self.assertEqual(self.request.call_count, 3)
+        for call in self.request.call_args_list:
+            self.assertEqual(call.args[0]["action"], "status")
+        with queue.session(OWNER) as state:
+            self.assertTrue(state["jobs"][0]["cancelled"])
+            self.assertEqual(queue.job(state)["target"]["recognition_id"], 52)
+            self.assertFalse(state["jobs"][2]["done"])
+            self.assertEqual(state["hold"], "paused_by_user")
+        spawn.assert_not_called()
+
     def test_new_effort_requires_explicit_choice_and_preserves_paused_queue(self):
         spawn = self.controls()
         old = dict(recognition_id=51, recognized=10, total=136, effort="low")

@@ -40,6 +40,27 @@ def queue_file() -> Path:
     return Path.home() / ".gemini" / "antigravity" / "velikie-opisi-queue.sqlite3"
 
 
+def worker_lock_path(conversation: str) -> Path:
+    if not valid_conversation(conversation):
+        raise ValueError("Invalid Antigravity conversation ID")
+    return queue_file().with_name(f"ocr-{conversation}.lock")
+
+
+def worker_running(conversation: str) -> bool | None:
+    path = worker_lock_path(conversation)
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)) as db:
+        try:
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return True
+            raise
+        db.rollback()
+    return False
+
+
 @contextmanager
 def session(conversation: str):
     if not valid_conversation(conversation):

@@ -20,6 +20,8 @@ from .ocr_monitor import MonitorStartError, launch as launch_monitor
 DEFAULT_MODEL = "gemini-4-carbon"
 INVENTORY_EFFORT = "low"
 NETWORK_DELAYS = (30, 60, 120, 300, 600)
+SITE_SYNC_INTERVAL = 180
+SITE_SYNC_BATCH = 20
 
 
 def whole_inventory(target):
@@ -160,6 +162,51 @@ def cancel_current(owner, client, recognition_id):
     return receipt
 
 
+def reconcile_cancelled(owner, client):
+    with queue.session(owner) as state:
+        if state.get("site") != client.site:
+            raise ValueError("Очередь другого сайта")
+        now = time.time()
+        if now < state.get("next_site_sync", 0):
+            return {"cancelled": []}
+        targets = [item["target"].copy() for item in state["jobs"]
+                   if not item["done"] and item["target"].get("recognition_id")]
+        if not targets:
+            return {"cancelled": []}
+        start = state.get("site_sync_offset", 0) % len(targets)
+        window = (targets[start:] + targets[:start])[:SITE_SYNC_BATCH]
+        state["next_site_sync"] = now + SITE_SYNC_INTERVAL
+        state["site_sync_offset"] = start + len(window)
+
+    removed = []
+    for target in window:
+        try:
+            receipt = run_request(client, target, "status")
+        except (RuntimeError, ValueError):
+            continue
+        if receipt.get("cancelled") is not True:
+            continue
+        with queue.session(owner) as state:
+            current = queue.job(state)
+            item = next((item for item in state["jobs"] if not item["done"] and item["target"] == target), None)
+            if state.get("site") != client.site or item is None:
+                continue
+            path = queue.results_path(item)
+            item.update(done=True, cancelled=True, receipt=receipt)
+            if item is current:
+                state.update(active=None, last_receipt=receipt)
+                if state.get("cancelling") == target["recognition_id"]:
+                    state.pop("cancelling")
+                    state["hold"] = "paused_by_user"
+                if not queue.job(state):
+                    state["hold"] = "cancelled"
+        if item is current:
+            record(owner, "cancel", target, recognized=receipt.get("recognized"), total=receipt.get("total"))
+        queue.remove_acknowledged_results(path)
+        removed.append(target["recognition_id"])
+    return {"cancelled": removed}
+
+
 def control(action, conversation=None, commands=None, effort=None, model=None, run_choice=None, recognition_id=None, *,
             site=None, link_monitor=True):
     if not conversation:
@@ -201,6 +248,8 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
         site = client.site
         if action == "cancel":
             return cancel_current(conversation, client, recognition_id)
+        if action == "reconcile":
+            return reconcile_cancelled(conversation, client)
         login_env = ocr.require_login(use_desktop=True) if action in ("one", "resume") else {}
         if tasks:
             with queue.session(conversation) as state:
@@ -660,8 +709,8 @@ def main(owner, action):
     if not queue.valid_conversation(owner):
         raise ValueError("Invalid conversation")
     # Per-queue process lock. It is released by the OS even after abrupt termination.
-    lock = queue.queue_file().with_name(f"ocr-{owner}.lock")
-    with closing(sqlite3.connect(lock, timeout=0)) as db:
+    lock = queue.worker_lock_path(owner)
+    with closing(sqlite3.connect(lock, timeout=.25)) as db:
         try:
             db.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError:

@@ -2,6 +2,7 @@ from contextlib import closing
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -36,6 +37,22 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(data["queues"][0]["recognized"], 4)
         self.assertTrue(data["queues"][0]["hold"])
         self.assertNotIn("untrusted", json.dumps(data))
+
+    def test_interrupted_controller_can_resume_with_its_original_batch(self):
+        with queue.session(OWNER) as state:
+            queue.enqueue(state, queue.targets("/recognize-inventory 30 recognition_id=42"))
+            state["active"] = {"controller": True, "started_at": 1, "ticket": "original"}
+            queue.job(state)["batch_id"] = "a" * 32
+        log.record(OWNER, "read", {"inventory_id": 30, "recognition_id": 42})
+        with closing(sqlite3.connect(queue.worker_lock_path(OWNER))) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            live = monitor.snapshot()["queues"][0]
+            self.assertTrue(live["active"])
+            self.assertFalse(live["can_resume"])
+        stopped = monitor.snapshot()["queues"][0]
+        self.assertTrue(stopped["can_resume"])
+        self.assertFalse(stopped["active"])
+        self.assertEqual((stopped["current_run"], stopped["batch"]), (42, "a" * 32))
 
     def test_quota_summary_uses_each_windows_reset(self):
         with queue.session(OWNER) as state:

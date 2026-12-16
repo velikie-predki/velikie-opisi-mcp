@@ -14,7 +14,7 @@ import secrets
 import sqlite3
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Thread
 import time
 import webbrowser
 
@@ -115,19 +115,24 @@ def describe_queue(owner, state, last):
     quota_wait = state.get("quota_wait") if retry and retry > time.time() else None
     current_run = (target.get("recognition_id") or item.get("review_id") or receipt.get("recognition_id")) if current else None
     cancelling = bool(state.get("cancelling"))
+    worker = queue.worker_running(owner) if current and (not active or active.get("controller")) else None
+    interrupted = bool(current and not cancelling and stage not in ("stop", "cancel")
+                       and ((active.get("controller") and worker is not True) or (not active and worker is False)))
     if hold == "cancelled":
         status = "Отменено на сайте"
     elif hold:
         status = "Пауза · " + REASONS[reason(hold)]
     elif not current:
         status = "Завершено"
+    elif interrupted:
+        status = "Воркер остановлен · можно возобновить"
     elif quota_wait:
         status = "Квота исчерпана · ожидаем обновления"
     elif stage == "error":
         status = STAGES[stage]
     elif retry and retry > time.time():
         status = STAGES.get(stage, "Ожидание") if stage != "stop" else "Ожидание"
-    elif stage and stage != "stop":
+    elif stage and stage not in ("stop", "cancel"):
         status = STAGES.get(stage, "В очереди")
     else:
         status = "Пачка открыта" if active else "В очереди"
@@ -145,10 +150,11 @@ def describe_queue(owner, state, last):
                 run=target.get("recognition_id") or
                 data.get("recognition_id") or receipt.get("recognition_id"), status=status, hold=bool(hold),
                 login_required=reason(hold) == "auth", current_run=current_run,
-                can_pause=bool(current and not hold and not cancelling),
-                can_resume=bool(current and not cancelling and (hold or stage == "stop") and (not active or stage == "stop")),
+                can_pause=bool(current and not hold and not cancelling and not interrupted),
+                can_resume=bool(current and not cancelling and (interrupted or stage == "stop"
+                                or (not active and (hold or (stage == "cancel" and worker is not True))))),
                 can_cancel=type(current_run) is int and current_run > 0,
-                active=bool(active), started=active.get("started_at"), retry=retry, batch=item.get("batch_id"),
+                active=bool(active) and not interrupted, started=active.get("started_at"), retry=retry, batch=item.get("batch_id"),
                 quota_waiting=bool(quota_wait), quota_reset_at=(quota_wait or {}).get("reset_at"),
                 updated=max(ts, active.get("started_at", 0), int(state.get("last_batch_at") or 0)),
                 count=len(jobs), done=sum(bool(j["done"]) for j in jobs),
@@ -257,6 +263,33 @@ def queue_action(owner, action, run):
     else:
         return 409, {"message": "Очередь ещё останавливается. Попробуйте после завершения пачки."}
     return 200, {"message": message}
+
+
+def start_site_sync(conversation=None):
+    stop = Event()
+
+    def refresh():
+        while not stop.is_set():
+            try:
+                rows = read(queue.queue_file(), "SELECT conversation,state FROM queue"
+                            + (" WHERE conversation=?" if conversation else ""), (conversation,) if conversation else ())
+                for owner, raw in rows:
+                    if stop.is_set():
+                        return
+                    state = json.loads(raw)
+                    if not queue.job(state) or not state.get("site") or time.time() < state.get("next_site_sync", 0):
+                        continue
+                    site = site_url(state["site"])
+                    if profile := queue_profile(site):
+                        with suppress(OSError, RuntimeError, ValueError, ExceptionGroup):
+                            asyncio.run(control_through_profile(profile, {"action": "reconcile", "conversation": owner,
+                                                                         "with_monitor": False}))
+            except (sqlite3.Error, OSError, ValueError):
+                pass
+            stop.wait(90)
+
+    Thread(target=refresh, daemon=True).start()
+    return stop
 
 
 class Monitor(BaseHTTPRequestHandler):
@@ -395,6 +428,7 @@ class ManualMonitor:
     def __init__(self):
         self.http = None
         self.worker = None
+        self.site_sync = None
 
     @property
     def url(self):
@@ -405,10 +439,12 @@ class ManualMonitor:
             self.http = server()
             self.worker = Thread(target=self.http.serve_forever, kwargs={"poll_interval": .1}, daemon=True)
             self.worker.start()
+            self.site_sync = start_site_sync()
         return self.url
 
     def stop(self):
         if self.http is not None:
+            self.site_sync.set()
             self.http.shutdown()
             self.worker.join()
             self.http.server_close()
@@ -566,8 +602,12 @@ def main():
             if not args.no_browser:
                 webbrowser.open(url)
             idle_timeout = 1800 if args.conversation else 300
-            while (args.no_browser and not args.conversation) or time.monotonic() - http.seen < idle_timeout:
-                http.handle_request()
+            site_sync = start_site_sync(args.conversation)
+            try:
+                while (args.no_browser and not args.conversation) or time.monotonic() - http.seen < idle_timeout:
+                    http.handle_request()
+            finally:
+                site_sync.set()
     except KeyboardInterrupt:
         pass
 
