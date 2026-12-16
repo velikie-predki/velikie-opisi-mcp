@@ -24,8 +24,6 @@ else:
 
 
 QUOTA_BUCKETS = ("gemini-5h", "gemini-weekly")
-NORMAL_SETTLE = 60
-SETTLE_QUOTA_THRESHOLD = 0.30
 RECHECK = 120
 UNKNOWN_RESET_RECHECK = 600
 TARGET = re.compile(r"(?i)/?recognize-inventory\s+([1-9]\d{0,9})\b(.*)")
@@ -214,9 +212,6 @@ def quota_gate(state: dict, now: float, current: dict) -> dict | None:
         return quota_wait(state, reset, reset, readings)
     if len(readings) != len(QUOTA_BUCKETS):
         return wait("quota_unavailable", now + RECHECK, readings)
-    settle = state.get("last_batch_at", 0) + NORMAL_SETTLE
-    if settle > now and any(reading["remaining"] <= SETTLE_QUOTA_THRESHOLD for reading in readings.values()):
-        return wait("usage_settling", settle, readings)
     return None
 
 

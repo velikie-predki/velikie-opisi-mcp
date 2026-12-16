@@ -432,7 +432,6 @@ class ControllerTests(unittest.TestCase):
         self.directory = Path(folder.name)
         self.enterContext(patch.object(queue, "queue_file", return_value=self.directory / "queue.sqlite3"))
         self.enterContext(patch("tempfile.gettempdir", return_value=folder.name))
-        self.enterContext(patch.object(queue, "NORMAL_SETTLE", 0))
         reset = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
         self.enterContext(patch.object(ocr, "quotas", return_value={
             k: {"reset_time":reset, "remaining_fraction":0.9} for k in queue.QUOTA_BUCKETS}))
@@ -447,6 +446,23 @@ class ControllerTests(unittest.TestCase):
     def enqueue(self, command):
         with queue.session(OWNER) as state:
             queue.enqueue(state, queue.targets(command))
+
+    def test_provider_quota_error_pauses_even_with_positive_usage(self):
+        self.enqueue("/recognize-inventory 30 recognition_id=42")
+        now = int(datetime.now(timezone.utc).timestamp())
+        with (
+            patch.object(runner.time, "time", return_value=now),
+            patch.object(runner, "batch", side_effect=RuntimeError("quota exhausted resets in 25m")),
+        ):
+            runner.drive(OWNER, once=True)
+        with queue.session(OWNER) as state:
+            self.assertFalse(state["hold"])
+            self.assertIsNone(state["active"])
+            self.assertEqual(queue.job(state)["target"]["recognition_id"], 42)
+            self.assertEqual(state["next_check_at"], now + 25 * 60)
+            self.assertEqual(state["quota_wait"]["reset_at"], now + 25 * 60)
+            # The usage provider can still return a positive sample after rejection.
+            self.assertEqual(queue.claim(state, now + 1, ocr.quotas())["reason"], "quota_exhausted")
 
     def controls(self):
         self.client.site = "test"

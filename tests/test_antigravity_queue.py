@@ -44,21 +44,9 @@ class AntigravityQueueTests(unittest.TestCase):
         self.assertEqual(queue.claim(self.state, NOW + 6, quotas())["target"]["inventory_id"], 3)
         self.assertEqual(self.state["jobs"][2]["target"]["jid"], 13)
 
-    def test_skips_settling_only_when_both_quota_windows_exceed_thirty_percent(self):
-        self.state["last_batch_at"] = NOW
-        self.assertIsNone(queue.quota_gate(self.state, NOW + 1, quotas(short=0.301, weekly=0.301)))
-        for short, weekly in ((0.30, 0.9), (0.9, 0.30), (0.1, 0.2)):
-            with self.subTest(short=short, weekly=weekly):
-                state = {**self.state, "samples": {}}
-                wait = queue.quota_gate(state, NOW + 1, quotas(short=short, weekly=weekly))
-                self.assertEqual(wait["reason"], "usage_settling")
-                self.assertEqual(wait["retry_at"], NOW + 60)
-
     def test_zero_waits_for_both_actual_resets(self):
         self.state["last_batch_at"] = NOW
-        self.assertEqual(queue.quota_gate(self.state, NOW + 1, quotas(short=0.13))["retry_at"], NOW + 60)
-        self.assertIsNone(queue.quota_gate(self.state, NOW + 61, quotas(short=0.004, weekly=0.005)))
-        low = queue.quota_gate(self.state, NOW + 241, quotas(short=0, weekly=0))
+        low = queue.quota_gate(self.state, NOW + 1, quotas(short=0, weekly=0))
         self.assertEqual(low["reason"], "quota_exhausted")
         self.assertEqual(low["retry_at"], NOW + 5000)
         self.assertEqual(self.state["quota_wait"]["reset_at"], NOW + 5000)
@@ -66,10 +54,13 @@ class AntigravityQueueTests(unittest.TestCase):
         self.assertEqual(queue.quota_gate(self.state, NOW + 271, quotas())["retry_at"], NOW + 5000)
         self.assertIsNone(queue.quota_gate(self.state, NOW + 5000, quotas(short_reset=NOW + 8000, weekly_reset=NOW + 9000)))
 
-    def test_nonzero_remainder_allows_next_batch(self):
+    def test_nonzero_remainder_allows_next_batch_immediately(self):
         queue.enqueue(self.state, queue.targets("/recognize-inventory 7"))
+        first = queue.claim(self.state, NOW, quotas())
+        queue.finish(self.state, first["ticket"], "more", NOW)
         current = quotas(short=0.0001, weekly=0.0001)
-        self.assertEqual(queue.claim(self.state, NOW, current)["state"], "ready")
+        self.assertEqual(queue.claim(self.state, NOW + 1, current)["state"], "ready")
+        self.assertNotIn("next_check_at", self.state)
 
     def test_quota_notification_is_durable_and_sent_once_with_wait(self):
         with tempfile.TemporaryDirectory() as work, patch.object(Path, "home", return_value=Path(work)):
