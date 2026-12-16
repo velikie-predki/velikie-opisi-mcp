@@ -555,7 +555,7 @@ def inventory_recognition_queue(
     monitor — получить новую ссылку на монитор указанной очереди.
     При monitor_error запуск очереди сохраняется. Получите ссылку отдельным действием monitor.
     Если монитор уже открыт, with_monitor=false отключает выдачу новой ссылки.
-    Если login_required=true, войдите в Antigravity CLI на машине очереди и повторите resume.
+    Если login_required=true, войдите в Antigravity CLI на машине очереди и повторите то же действие.
     """
     from .ocr_agent import LoginRequired
     from .ocr_runner import control

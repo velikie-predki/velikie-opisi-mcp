@@ -201,6 +201,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
         site = client.site
         if action == "cancel":
             return cancel_current(conversation, client, recognition_id)
+        login_env = ocr.require_login(use_desktop=True) if action in ("one", "resume") else {}
         if tasks:
             with queue.session(conversation) as state:
                 if state.get("site", site) != site:
@@ -227,7 +228,6 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
                         raise ValueError("Дождитесь остановки текущей пачки")
     finally:
         client.close()
-    login_env = ocr.require_login(use_desktop=True) if action == "resume" else {}
     launch = False
     with queue.session(conversation) as state:
         if state.setdefault("site", site) != site:

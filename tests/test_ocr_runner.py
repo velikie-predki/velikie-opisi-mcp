@@ -470,6 +470,33 @@ class ControllerTests(unittest.TestCase):
         self.login.assert_called_with(use_desktop=True)
         self.assertEqual(spawn.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"], "unix:path=desktop-bus")
 
+    def test_monitor_one_uses_desktop_login_and_only_starts_one_batch(self):
+        spawn = self.controls()
+        command = "/recognize-inventory 30 recognition_id=42"
+        self.enqueue(command)
+        self.enqueue("/recognize-inventory 31 recognition_id=43")
+        with queue.session(OWNER) as state:
+            state.update(site="test", hold="auth")
+            queue.job(state)["batch_id"] = "a" * 32
+        self.login.side_effect = ocr.LoginRequired("auth")
+        result = server.inventory_recognition_queue("one", OWNER, [command], run_choice="continue", with_monitor=False)
+        self.assertTrue(result["login_required"])
+        self.request.assert_not_called()
+        spawn.assert_not_called()
+        self.assertEqual(runner.control("status", OWNER)["hold"], "auth")
+
+        self.login.side_effect = None
+        self.login.return_value = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=desktop-bus"}
+        self.request.return_value = dict(recognition_id=42)
+        result = server.inventory_recognition_queue("one", OWNER, [command], run_choice="continue", with_monitor=False)
+        self.assertTrue(result["started"])
+        self.assertEqual(result["pending"], 2)
+        self.assertEqual(result["current"]["batch_id"], "a" * 32)
+        self.login.assert_called_with(use_desktop=True)
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.args[0][-1], "one")
+        self.assertEqual(spawn.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"], "unix:path=desktop-bus")
+
     def test_monitor_labels_follow_the_object_without_becoming_ocr_arguments(self):
         self.controls()
         self.request.side_effect = [
