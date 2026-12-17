@@ -26,6 +26,15 @@ class ConfigurationTests(unittest.TestCase):
         self.binding = patch.object(server, "client", self.client)
         self.binding.start(); self.addCleanup(self.binding.stop)
 
+    def test_content_type_is_independent_from_document_kind(self):
+        server.create_document(5, "Book", content_type=1)
+        row = json.loads(self.requests[-1].content)[0]
+        self.assertEqual((row["docDataType"], row["docContentType"], row["viewMode"]), (0, 1, 0))
+        server.admin_update("documents", [{"id": 9, "docContentType": 2}], {"pid": 5})
+        self.assertEqual(json.loads(self.requests[-1].content)[0]["docContentType"], 2)
+        with self.assertRaises(ApiError):
+            server.create_document(5, "Book", fields={"docContentType": 3}, content_type=1)
+
     def test_create_each_document_kind(self):
         for kind, expected in [("table", 0), ("text", 1), ("link", 2)]:
             server.create_document(5, "Document", kind, "https://archive.test/item" if kind == "link" else None)

@@ -99,6 +99,7 @@ class AgentTests(unittest.TestCase):
                                         prompt="Исправляй только пунктуацию."))
             sent = worker.ask.call_args.args[0][0]["text"]
             self.assertEqual("уезд, Поповская волость, село" in sent, dtype == 1)
+            self.assertEqual("Параскеву" in sent, dtype == 1)
             for rule in ("Сохраняй авторскую пунктуацию.", "Орфографию, пунктуацию и регистр букв НЕ меняй"):
                 ocr.recognize(worker, dict(page(), dtype=dtype, document_schema=schema, prompt=rule))
                 sent = worker.ask.call_args.args[0][0]["text"]
@@ -118,6 +119,16 @@ class AgentTests(unittest.TestCase):
         self.assertIn("«младенческ.»", sent)
         for term in ("1об.-2", "пореформенная", "дополнительно", "именительном падеже", "«крестьянина»"):
             self.assertIn(term, sent)
+
+    def test_number_rules_for_saved_metric_prompt(self):
+        for kind in ("", "Тип документа — ревизская сказка"):
+            worker = agent()
+            prompt = kind + "\n[МК dtid=1 листы=1] №+пол"
+            ocr.recognize(worker, dict(page(), dtype=1, prompt=prompt))
+            sent = worker.ask.call_args.args[0][0]["text"]
+            self.assertEqual("1м, 2ж" in sent, not kind)
+            self.assertEqual("1m, 2w" in sent, not kind)
+            self.assertIn("имена и отчества", sent)
 
     def test_metric_abbreviations(self):
         for source, expected in [

@@ -157,7 +157,8 @@ def list_records(document_id: int, limit: int = 100, offset: int = 0) -> dict:
 
 @app.tool(annotations=READ)
 def document_schema(document_id: int) -> dict:
-    """Типы данных документа и описания его видимых полей: name, title, type_id."""
+    """Тип документа docContentType, типы записей и видимые поля name, title, type_id, fieldMeaning.
+    На старом сайте полную конфигурацию читайте через admin_list (documents, document_fields)."""
     return api().read("document_schema", id=document_id)
 
 
@@ -286,6 +287,8 @@ def admin_create(entity: Entity, rows: list[dict], params: dict[str, Any] | None
 @app.tool(annotations=WRITE)
 def admin_update(entity: Entity, rows: list[dict], params: dict[str, Any] | None = None) -> dict:
     """Изменить объекты через AJAX админки. Каждый объект rows должен содержать id.
+    Для documents задавайте docContentType (0=не определён, 1=МК, 2=ИР, 3=РС) с params.pid.
+    Для document_fields сохраняйте текущий dbColNum при обновлении fieldMeaning.
     Права и набор разрешённых полей определяет сайт.
     """
     if not rows or any("id" not in row for row in rows):
@@ -1083,12 +1086,21 @@ def reorder_inventory_images(image_ids: list[int], preview_token: str) -> dict:
 
 @app.tool(annotations=WRITE)
 def create_document(project_id: int, title: str, kind: Literal["table", "text", "link"] = "table",
-                    url: str | None = None, fields: dict[str, Any] | None = None) -> dict:
+                    url: str | None = None, fields: dict[str, Any] | None = None,
+                    content_type: Literal[0, 1, 2, 3] | None = None) -> dict:
     """Создать документ: table=таблица, text=текст, link=ссылка (для неё обязателен url).
-    fields — остальные поля карточки сайта: docGeo, docDateBegin, docDateEnd и т.п.
+    content_type или fields.docContentType (0=не определён, 1=метрическая книга,
+    2=исповедная роспись, 3=ревизская сказка). Для МК по умолчанию viewMode=0.
+    fields — остальные поля карточки сайта, включая docGeo, docDateBegin, docDateEnd.
     Вид выбирается при создании; менять docDataType существующего документа сайт не разрешает.
     """
     row = {**(fields or {}), "docTitle": title, "docDataType": {"table": 0, "text": 1, "link": 2}[kind]}
+    if content_type is not None:
+        if "docContentType" in row and row["docContentType"] != content_type:
+            raise ApiError("Conflicting content_type and fields.docContentType")
+        row["docContentType"] = content_type
+    if kind == "table" and row.get("docContentType") == 1:
+        row.setdefault("viewMode", 0)
     if kind == "link":
         row["docURL"] = url or row.get("docURL", "")
         if not row["docURL"]:
@@ -1172,7 +1184,9 @@ def configure_fields(target_id: int, target_type: Literal[0, 1], action: Literal
     dbColNum, fieldTitle, fieldTitleShort, fieldType, showOrder, sortId, fieldMeaning,
     inherit, fieldWidth/Height, tooltipGroup, newRow и остальные настройки сайта).
     Для документов fieldMeaning=1 обозначает номер листа, 2 — заголовок группы
-    для контекста между пачками MCP, 0 — поле без специальной роли.
+    для контекста между пачками MCP, 0 — поле без специальной роли. 3 — номер записи без пола.
+    Номер записи и пол слитно на языке бланка (1м, 2ж или 1m, 2w): 4 — общая нумерация,
+    5 — раздельно по полу, 6 — порядок неизвестен. При update сохраняйте текущий dbColNum.
     В update/delete каждый объект содержит id КОНФИГУРАЦИИ. Переименование dbColNum
     переносит содержимое штатным обработчиком. Перед изменением читайте admin_list
     с entity=inventory_fields/document_fields и родительскими iid или did/dtid.
@@ -1258,6 +1272,7 @@ def save_preset(target_id: int, target_type: Literal[0, 1], title: str, category
 @app.tool(annotations=IMPORT)
 def apply_field_preset(target_id: int, target_type: Literal[0, 1], title: str) -> dict:
     """Заменить поля описи или документа сохранённым пресетом через presetManage/load.
+    Для документов пресет может задать docContentType. Сверьте его, fieldMeaning и новые dtid.
     Пресет может быть проектным или системным. Сайт запрещает замену типов/полей документа с набранными записями.
     """
     if not title.strip():
