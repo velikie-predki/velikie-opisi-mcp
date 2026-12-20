@@ -1338,6 +1338,23 @@ def import_field_preset(project_id: int, target_type: Literal[0, 1], payload: di
     return api().ajax("presetManage", params, json_body=payload)
 
 
+FundSelectionId = Annotated[int, Field(strict=True, gt=0, le=2147483647)]
+
+
+@app.tool(annotations=WRITE)
+def set_fund_collab_status(archive_id: FundSelectionId,
+                           fund_ids: Annotated[list[FundSelectionId], Field(min_length=1, max_length=500)],
+                           status: Annotated[int, Field(strict=True, ge=0, le=3)]) -> dict:
+    """Согласование набора с архивом для точных ID фондов одного архива (до 500).
+    0 — нет сведений, 1 — запрошено, 2 — согласовано, 3 — отказано.
+    Используйте ID из admin_list(funds). Возвращает проверенные статусы и число изменений.
+    """
+    if len(set(fund_ids)) != len(fund_ids):
+        raise ToolError("ID фондов должны быть уникальными.")
+    return api().ajax("fundManage", {"action": "setCollabStatus", "aid": archive_id,
+                                     "targetIdStr": ",".join(map(str, fund_ids)), "collabStatus": status})
+
+
 @app.tool(annotations=WRITE)
 def set_inventory_status(inventory_id: int, status: Literal[0, 1, 2, 3, -1, -2]) -> dict:
     """Статус описи: 0 открыта, 1 завершена, 2 приостановлена, 3 в архиве;

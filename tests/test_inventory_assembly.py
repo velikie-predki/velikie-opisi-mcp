@@ -27,6 +27,20 @@ class InventoryAssemblyTests(unittest.TestCase):
         binding.start()
         self.addCleanup(binding.stop)
 
+    def test_fund_collaboration_uses_only_selected_ids(self):
+        ids = list(range(1001, 1203))
+        server.set_fund_collab_status(3, ids, 2)
+        request, = self.requests
+        self.assertEqual(request.method, "POST")
+        self.assertEqual(request.url.params["oper"], "fundManage")
+        self.assertEqual(request.url.params["action"], "setCollabStatus")
+        self.assertEqual(request.url.params["aid"], "3")
+        self.assertEqual(request.url.params["targetIdStr"], ",".join(map(str, ids)))
+        self.assertEqual(request.url.params["collabStatus"], "2")
+        with self.assertRaises(server.ToolError):
+            server.set_fund_collab_status(3, [11, 11], 2)
+        self.assertEqual(len(self.requests), 1)
+
     def test_preview_posts_ids_outside_url_with_csrf(self):
         server.preview_inventory_operation(12, "move", 13, [101, 102])
         request = self.requests[-1]
