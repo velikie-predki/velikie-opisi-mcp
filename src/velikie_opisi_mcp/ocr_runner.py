@@ -411,7 +411,8 @@ INVENTORY_TEXT = {"caseTitle", "caseRemark", "caseChapterShort", "caseChapterSub
 INVENTORY_RULES = """
 В edits разрешены только изменившиеся поля из editable конкретной строки.
 Заголовки и примечания могут быть обрезаны для показа. Не переписывай и не дополняй оригиналы.
-Готовые переводы скрыты. Переводи только нерусский текст, если в editable есть соответствующий ключ _transRu.
+Проверяй язык каждого значения, даже при русском заголовке дела. Укажи все языки записей в languages.
+Переводи каждое нерусское значение в доступный ключ _transRu, включая рубрики и примечания. Готовые переводы скрыты.
 Верхний fields содержит только подтверждённые по скану ключи из missing_fields при inspect_form.
 Если исправлений нет, верни edits: []. Не копируй строки из задания в ответ.
 """
@@ -530,8 +531,10 @@ def review(task, model, effort, owner=None, *, cancelled=None):
         images = window.get("images", [])
         if len(images) > 2 or [s["image_id"] for s in images] != window.get("scan_ids", []):
             raise OcrValidationError("Сайт вернул другой список сканов для задачи сверки")
-        if kind == "inventory" and [s["image_id"] for s in images] != [window["image_id"]]:
-            raise OcrValidationError("Для сверки описи отсутствует скан текущего листа")
+        if kind == "inventory":
+            expected_scans = [] if window.get("translation_only") is True else [window["image_id"]]
+            if window.get("scan_ids") != expected_scans:
+                raise OcrValidationError("Неверный набор сканов для этапа сверки описи")
         for scan in images:
             parts.extend([ocr.text(f"image_id={scan['image_id']}"), ocr.image(scan["image_base64"])])
         expected_ids = [row["id"] for row in window["tasks"]]
@@ -554,6 +557,8 @@ def review(task, model, effort, owner=None, *, cancelled=None):
                     if [row.get("id") for row in rows] != expected_ids:
                         raise ocr.ModelResponseError("Идентификаторы решений в ответе модели не совпадают с задачами сверки")
                     skipped = protect_inventory_fields(window, rows[0]) if kind == "inventory" else 0
+                    if kind == "inventory" and window.get("translation_only") and not rows[0]["languages"] and not rows[0].get("manual"):
+                        raise ocr.ModelResponseError("Не указаны языки проверенных значений")
                 except (json.JSONDecodeError, ocr.EmptyResponse, ocr.ModelResponseError) as exc:
                     failure = exc
                 usage = agent.snapshot({})

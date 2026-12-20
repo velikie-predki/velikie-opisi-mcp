@@ -744,7 +744,9 @@ async def inventory_recognition_review(
     sheet_ids: RecognitionSheetIds | None = None,
     image_delivery: RecognitionImageDelivery = "inline",
 ) -> list[TextContent | ImageContent]:
-    """Получить следующее задание итоговой сверки описи с конкретным сканом или предпросмотр правок.
+    """Получить задание сверки описи, перевода текста или предпросмотр правок.
+    При translation_only=true скан не нужен. Определите языки всех значений и заполните
+    доступные поля _transRu для иноязычных записей, включая разделы и примечания.
     Сдавайте решения через inventory_recognition_submit с batch_id, image_id и точным recognition_id.
     На стадии preview сверяйте сводку и отправляйте [{"action":"apply"}]. Стадия done означает завершение.
     """

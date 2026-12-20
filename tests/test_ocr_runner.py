@@ -1110,6 +1110,22 @@ class ControllerTests(unittest.TestCase):
             self.assertTrue(state["jobs"][0]["done"])
             self.assertNotIn("review_checkpoint", state["jobs"][0])
 
+    def test_inventory_review_translation_without_scan(self):
+        task = dict(review_id=11, target=dict(inventory_id=3, dtype=0))
+        row = dict(row=1, fields=dict(caseChapterShort="Особові справи"), check={},
+                   editable=["caseChapterShort_transRu"])
+        window = dict(stage="review", prompt="Translate", tasks=[dict(id="0", rows=[row], inspect_form=False)],
+                      missing_fields=[], batch_id="a"*32, image_id=2, translation_only=True, scan_ids=[])
+        self.request.side_effect = [dict(recognition_id=11, inventory_review=window),
+                                    dict(recognition_id=11, inventory_review_pending=True)]
+        worker = agent()
+        edit = dict(row=1, fields=dict(caseChapterShort_transRu="Личные дела"))
+        worker.ask.return_value = json.dumps([dict(id="0", edits=[edit], fields=[], languages=["UA"], manual=0)])
+        with patch.object(ocr, "isolated", return_value=nullcontext(worker)):
+            runner.review(task, runner.DEFAULT_MODEL, "low", OWNER)
+        self.assertEqual(len(worker.ask.call_args.args[0]), 1)
+        self.assertEqual(json.loads(self.request.call_args.args[0]["results"][0]["text"])[0]["edits"], [edit])
+
     def test_inventory_review_legacy_hidden_translations_and_monitor(self):
         task = dict(review_id=11, target=dict(inventory_id=3, dtype=0))
         source = dict(caseTitle="Original", caseRemark="Note", caseTitle_transRu="Saved")
