@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from .antigravity_usage import valid_conversation
 from .benchmark import MAX_BENCHMARK_TARGETS, SCAN, TICKET, VARIANT_PATTERN, directory as benchmark_directory, discard_scans, handoff, write_file
-from .client import ApiError, Client, ConnectionFailed, SessionExpired
+from .client import ApiError, Client, ConnectionFailed, LoginThrottled, SessionExpired
 
 Entity = Literal["archives", "funds", "inventories", "cases", "projects", "documents", "records", "inventory_fields", "document_types", "document_fields", "images"]
 CRUD = {"archives": "crudArchiveList", "funds": "crudFundList", "inventories": "crudInventoryList",
@@ -512,6 +512,11 @@ async def _inventory_recognition(inventory_id: int, action: str, *, dtype: int =
     for attempt, delay in enumerate(chain(RECOGNITION_RETRY_DELAYS, repeat(RECOGNITION_RETRY_DELAYS[-1])), 1):
         try:
             response = await to_thread(api().inventory_recognition, request)
+        except LoginThrottled as error:
+            if wait := recognition_wait.get():
+                await to_thread(wait, attempt, error.delay)
+                continue
+            delay = error.delay
         except ConnectionFailed:
             if wait := recognition_wait.get():
                 await to_thread(wait, attempt)
@@ -562,7 +567,9 @@ def inventory_recognition_queue(
     Если login_required=true, войдите в Antigravity CLI на машине очереди и повторите то же действие.
     """
     from .ocr_agent import LoginRequired
-    from .ocr_runner import control
+    from .ocr_runner import control, reconcile_cancelled
+    if action == "reconcile" and conversation and not (commands or run_choice or recognition_id):
+        return reconcile_cancelled(conversation, api())
     try:
         return control(action, conversation, commands, effort, model, run_choice, recognition_id, link_monitor=with_monitor)
     except LoginRequired:

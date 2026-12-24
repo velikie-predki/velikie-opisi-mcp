@@ -2,7 +2,7 @@
 import argparse
 import asyncio
 from concurrent.futures import Future
-from contextlib import closing, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, closing, suppress
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -293,7 +293,8 @@ def queue_profile(site):
     return None
 
 
-async def control_through_profile(entry, arguments):
+@asynccontextmanager
+async def profile_session(entry):
     import anyio
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -306,11 +307,17 @@ async def control_through_profile(entry, arguments):
     env.update(configured)
     env["VO_URL"] = site
     parameters = StdioServerParameters(command=entry["command"], args=entry.get("args", []), env=env)
-    with anyio.fail_after(150), open(os.devnull, "w") as errors:
+    with open(os.devnull, "w") as errors:
         async with stdio_client(parameters, errlog=errors) as (reader, writer):
             async with ClientSession(reader, writer) as session:
-                await session.initialize()
-                result = await session.call_tool("inventory_recognition_queue", arguments)
+                with anyio.fail_after(150):
+                    await session.initialize()
+                yield session
+
+
+async def queue_request(session, arguments):
+    async with asyncio.timeout(150):
+        result = await session.call_tool("inventory_recognition_queue", arguments)
     if result.is_error:
         raise RuntimeError("Сайт отклонил запрос")
     data = result.structured_content
@@ -319,6 +326,11 @@ async def control_through_profile(entry, arguments):
     if not isinstance(data, dict):
         raise RuntimeError("Сайт отклонил запрос")
     return data
+
+
+async def control_through_profile(entry, arguments):
+    async with profile_session(entry) as session:
+        return await queue_request(session, arguments)
 
 
 def queue_action(owner, action, run):
@@ -357,28 +369,42 @@ def queue_action(owner, action, run):
 def start_site_sync(conversation=None):
     stop = Event()
 
-    def refresh():
+    async def refresh():
+        blocked_until = {}
         while not stop.is_set():
             try:
-                rows = read(queue.queue_file(), "SELECT conversation,state FROM queue"
-                            + (" WHERE conversation=?" if conversation else ""), (conversation,) if conversation else ())
-                for owner, raw in rows:
-                    if stop.is_set():
-                        return
-                    state = json.loads(raw)
-                    if ((not queue.job(state) and not queue.deferred_job(state)) or not state.get("site")
-                            or time.time() < state.get("next_site_sync", 0)):
-                        continue
-                    site = site_url(state["site"])
-                    if profile := queue_profile(site):
-                        with suppress(OSError, RuntimeError, ValueError, ExceptionGroup):
-                            asyncio.run(control_through_profile(profile, {"action": "reconcile", "conversation": owner,
-                                                                         "with_monitor": False}))
-            except (sqlite3.Error, OSError, ValueError):
-                pass
-            stop.wait(90)
+                async with AsyncExitStack() as stack:
+                    sessions = {}
+                    while not stop.is_set():
+                        rows = read(queue.queue_file(), "SELECT conversation,state FROM queue"
+                                    + (" WHERE conversation=?" if conversation else ""), (conversation,) if conversation else ())
+                        pending = {}
+                        for owner, raw in rows:
+                            state = json.loads(raw)
+                            if state.get("site") and (queue.job(state) or queue.deferred_job(state)):
+                                site = site_url(state["site"])
+                                pending.setdefault(site, []).append((owner, state.get("next_site_sync", 0)))
+                        profiles = {site: queue_profile(site) for site in pending}
+                        if any(profiles.get(site) != entry for site, (entry, _) in sessions.items()):
+                            break  # Close stale sessions before switching profiles.
+                        for site, owners in pending.items():
+                            for owner, due in owners:
+                                if stop.is_set():
+                                    return
+                                if not profiles[site] or time.time() < max(due, blocked_until.get(site, 0)):
+                                    continue
+                                if site not in sessions:
+                                    session = await stack.enter_async_context(profile_session(profiles[site]))
+                                    sessions[site] = (profiles[site], session)
+                                result = await queue_request(sessions[site][1], {
+                                    "action": "reconcile", "conversation": owner, "with_monitor": False})
+                                if result.get("retry_after"):
+                                    blocked_until[site] = time.time() + result["retry_after"]
+                        await asyncio.to_thread(stop.wait, 90)
+            except (sqlite3.Error, OSError, ValueError, RuntimeError, ExceptionGroup):
+                await asyncio.to_thread(stop.wait, 90)
 
-    Thread(target=refresh, daemon=True).start()
+    Thread(target=lambda: asyncio.run(refresh()), daemon=True).start()
     return stop
 
 

@@ -23,6 +23,8 @@ STAGES = {
     "wait_dns": "Сбой DNS в Antigravity · ожидаем повтор",
     "wait_cli": "Нет связи с сервисом Antigravity · ожидаем повтор",
     "wait_site": "Нет связи с сайтом · ожидаем повтор",
+    "wait_login": "Слишком много попыток входа в ВО · ожидаем разблокировки",
+    "login_retry": "Повтор входа в ВО",
     "network_retry": "Повтор после сбоя связи",
     "retry_empty": "Пустой ответ или превышен лимит", "save": "Результат сохранён",
     "split_response": "Ответ отклонён · уменьшаем пачку",
@@ -45,6 +47,7 @@ REASONS = {
     "media_limit": "Изображения одного задания превышают лимит CLI в 24 МиБ",
     "empty": "Пустой или обрезанный ответ модели", "invalid": "Проверка данных не пройдена",
     "site": "Сайт отклонил запрос", "system": "Ошибка локального процесса",
+    "login_limit": "Слишком много попыток входа в ВО",
     "other": "Подробности в состоянии очереди MCP",
 }
 COUNTERS = {"count", "accepted", "rejected", "recognized", "total", "result_rows", "input_tokens",
@@ -62,6 +65,8 @@ def log_file():
 
 def reason(error):
     value = str(error)
+    if value.startswith("Слишком много попыток входа."):
+        return "login_limit"
     if value in REASONS:
         return value
     if value == "Antigravity CLI: session/prompt (-32602)":

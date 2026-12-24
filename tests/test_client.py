@@ -271,6 +271,30 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(set(requests)), 1)
         self.assertEqual(json.loads(requests[0])["batch_id"], ticket)
 
+    async def test_login_limit_retries_same_batch_with_server_or_legacy_delay(self):
+        requests = []
+
+        def handle(request):
+            requests.append(request.content)
+            if len(requests) <= 2:
+                headers = {"Retry-After": "32"} if len(requests) == 1 else {}
+                return httpx.Response(403, headers=headers, json={
+                    "error": "Слишком много попыток входа. Повторите через 15 минут."})
+            return httpx.Response(200, json={"result": {"complete": True}})
+
+        client = self.make(handle)
+        client.authenticated = True
+        client.csrf = "test-csrf"
+        waits = []
+        token = server.recognition_wait.set(lambda attempt, delay: waits.append((attempt, delay)))
+        try:
+            with patch.object(server, "client", client):
+                await server._inventory_recognition(101, "exchange")
+        finally:
+            server.recognition_wait.reset(token)
+        self.assertEqual(waits, [(1, 32), (2, 900)])
+        self.assertEqual(len(set(requests)), 1)
+
     async def test_recognition_does_not_retry_an_access_error(self):
         client = self.make(lambda req: httpx.Response(403, json={"error": "access denied"}))
         client.authenticated = True

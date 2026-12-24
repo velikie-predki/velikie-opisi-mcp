@@ -169,6 +169,7 @@ def cancel_current(owner, client, recognition_id):
 
 
 def reconcile_cancelled(owner, client):
+    from .client import LoginThrottled
     with queue.session(owner) as state:
         if state.get("site") != client.site:
             raise ValueError("Очередь другого сайта")
@@ -188,6 +189,8 @@ def reconcile_cancelled(owner, client):
     for target in window:
         try:
             receipt = run_request(client, target, "status")
+        except LoginThrottled as error:
+            return {"cancelled": removed, "retry_after": error.delay}
         except (RuntimeError, ValueError):
             continue
         if receipt.get("cancelled") is not True:
@@ -721,9 +724,10 @@ class WaitStopped(Exception):
     pass
 
 
-def network_wait(owner, stage, attempt, ticket=None):
+def network_wait(owner, stage, attempt, ticket=None, delay=None):
     """Keep the pending request intact, without holding a queue lock while asleep."""
-    delay = NETWORK_DELAYS[min(attempt, len(NETWORK_DELAYS)) - 1]
+    if delay is None:
+        delay = NETWORK_DELAYS[min(attempt, len(NETWORK_DELAYS)) - 1]
     retry_at = time.time() + delay
     while True:
         with queue.session(owner) as state:
@@ -738,7 +742,8 @@ def network_wait(owner, stage, attempt, ticket=None):
             remaining = retry_at - time.time()
             if remaining <= 0:
                 state.pop("next_check_at", None)
-                record(owner, "prompt_retry" if stage == "wait_prompt" else "network_retry",
+                retry_stage = {"wait_prompt": "prompt_retry", "wait_login": "login_retry"}.get(stage, "network_retry")
+                record(owner, retry_stage,
                        item["target"], item.get("batch_id"), attempt=attempt)
                 return
         time.sleep(min(2, remaining))
@@ -794,7 +799,10 @@ def drive(owner, once=False):
             else:
                 model = state.get("model", DEFAULT_MODEL) if target.get("jid") else DEFAULT_MODEL
                 effort = state.get("effort")
-        callback = server.recognition_wait.set(lambda n: network_wait(owner, "wait_site", n, task["ticket"]))
+        def wait_for_site(attempt, delay=None):
+            network_wait(owner, "wait_login" if delay else "wait_site", attempt, task["ticket"], delay)
+
+        callback = server.recognition_wait.set(wait_for_site)
         try:
             try:
                 receipt = batch(owner, task, quota, model, effort)

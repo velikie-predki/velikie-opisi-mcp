@@ -29,9 +29,16 @@ class SessionExpired(ApiError):
     pass
 
 
+class LoginThrottled(ApiError):
+    message = "Слишком много попыток входа. Повторите через 15 минут."
+
+    def __init__(self, retry_after=None):
+        super().__init__(self.message)
+        self.delay = int(retry_after) if re.fullmatch(r"[1-9][0-9]{0,3}", retry_after or "") else 900
+
+
 LOGIN_REFUSALS = {
     "Недействительный ключ MCP.",
-    "Слишком много попыток входа. Повторите через 15 минут.",
     "Сначала завершите текущую сессию MCP.",
 }
 CSRF_REASONS = {
@@ -125,6 +132,8 @@ class Client:
         if response.is_error or payload.get("success") is False or (isinstance(result, dict) and result.get("success") is False):
             # Never echo the HTTP request, credentials, cookies or unbounded server HTML.
             message = payload.get("error") or result.get("errors") or payload.get("errors") or f"HTTP {response.status_code}"
+            if response.status_code in (403, 429) and message == LoginThrottled.message:
+                raise LoginThrottled(response.headers.get("Retry-After"))
             if response.status_code == 403 and isinstance(message, str) and message.startswith("Сессия истекла."):
                 sent_cookie = any(part.strip().startswith("VOMCPSESSID=")
                                   for part in response.request.headers.get("Cookie", "").split(";"))
