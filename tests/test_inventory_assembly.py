@@ -71,6 +71,12 @@ class InventoryAssemblyTests(unittest.TestCase):
         self.assertEqual(json.loads(self.requests[-1].content), [
             dict(inventory_id=91, target_inventory_id=92, fund_id=91, trash_fund=True, confirm=True)])
 
+    def test_whole_replacement_preserves_order_of_parts(self):
+        server.preview_replaced_inventory(91, [94, 92], 91)
+        self.assertEqual(json.loads(self.requests[-1].url.params["target_inventory_id"]), [94, 92])
+        server.trash_replaced_inventory(91, [94, 92], 91, "saved", True)
+        self.assertEqual(json.loads(self.requests[-1].content)[0]["target_inventory_id"], [94, 92])
+
     def test_trash_uses_exact_original_crud_rows(self):
         server.trash_empty_inventory(12, "empty-preview")
         self.assertEqual(json.loads(self.requests[-1].content), [{"id": 12}])

@@ -1052,23 +1052,24 @@ def trash_empty_inventory(inventory_id: int, preview_token: str) -> dict:
 
 
 @app.tool(annotations=READ)
-def preview_replaced_inventory(inventory_id: int, target_inventory_id: int, fund_id: int,
+def preview_replaced_inventory(inventory_id: int, target_inventory_id: int | list[int], fund_id: int,
                                trash_fund: bool = False) -> dict:
-    """НАРБ-Баш. Проверить старую М-опись и опубликованную замену. fund_id — старый фонд.
+    """НАРБ-Баш. target_inventory_id — ID замены или список ID всех её частей. fund_id — старый фонд.
     trash_fund=true включает в план и фонд, только если это его последняя опись.
-    При blockers ничего не удалять. Сверьте состав, тома и каждое расхождение review_before_confirm
-    по сканам. При сомнениях остановитесь. Запросите согласие на точный план.
+    Проверьте полноту по содержанию всех частей. Новая нумерация приоритетна. Старая опись
+    уходит целиком с правками. При blockers или сомнениях остановитесь. Требуется согласие на план.
     """
     return _inventory_assembly({"action": "preview", "operation": "trash_replaced",
-        "inventory_id": inventory_id, "target_inventory_id": target_inventory_id,
+        "inventory_id": inventory_id, "target_inventory_id": json.dumps(target_inventory_id),
         "fund_id": fund_id, "trash_fund": int(trash_fund)})
 
 
 @app.tool(annotations=IMPORT)
-def trash_replaced_inventory(inventory_id: int, target_inventory_id: int, fund_id: int,
+def trash_replaced_inventory(inventory_id: int, target_inventory_id: int | list[int], fund_id: int,
                              preview_token: str, confirm: Annotated[bool, Field(strict=True)],
                              trash_fund: bool = False) -> dict:
-    """НАРБ-Баш. Переместить старую М-опись с импортом в корзину, при trash_fund также пустой фонд.
+    """НАРБ-Баш. Удалить всю старую М-опись с правками в корзину, при trash_fund также пустой фонд.
+    Передайте тот же ID или список ID замен в том же порядке после проверки полноты по содержанию.
     Только после согласия оператора на точный план preview_replaced_inventory в этой сессии.
     При потере ответа проверьте состояние, не повторяйте запись автоматически.
     """
