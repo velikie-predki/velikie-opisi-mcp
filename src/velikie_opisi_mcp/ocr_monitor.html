@@ -105,6 +105,16 @@ async function controlQueue(action){
  finally{controlling=false;controls();refresh()}
 }
 actions.forEach(action=>{$(action).onclick=()=>controlQueue(action)});
+function sheetProgress(totals){
+ const planned=totals.unknown ? (totals.total?num(totals.total)+' + ?':'?') : num(totals.total);
+ return num(totals.accepted)+' / '+planned;
+}
+function queueLabel(q){
+ const p=q.progress;
+ if(!p||!p.count)return label(q)+' · '+q.status;
+ const objects=p.documents===0?'Описей':p.documents===p.count?'Документов':'Объектов';
+ return objects+' '+num(p.done)+' / '+num(p.count)+' · Листов '+sheetProgress(p)+' · '+label(q)+' · '+q.status;
+}
 function showOverview(data){
  const totals=data.overview;
  $('overview').hidden=!totals||!totals.count;
@@ -116,7 +126,7 @@ function showOverview(data){
    ['Готово объектов',num(totals.done)+' / '+num(totals.count)],
    ['Осталось объектов',num(totals.count-totals.done)],
    ['Открыто пачек',num(active)],
-   ['Принято листов',num(totals.accepted)+' / '+(totals.total?num(totals.total):'—')+(totals.unknown&&totals.total?' +':'')],
+   ['Принято листов',sheetProgress(totals)],
    ['Строк',num(totals.rows)],
    ['Учтённые токены · вход / выход',num(totals.incoming)+' / '+num(totals.outgoing)]
  ];
@@ -138,12 +148,12 @@ function showOverview(data){
 }
 function show(data){
  showOverview(data);
- const queues=data.queues,signature=JSON.stringify(queues.map(q=>[label(q),q.status]));
+ const queues=data.queues,signature=JSON.stringify(queues.map(q=>[q.owner,queueLabel(q)]));
  if(previous!==signature){
    previous=signature;
    const current=picker.value;
    picker.length=1;
-   queues.forEach(q=>picker.add(new Option(label(q)+' · '+q.status,q.owner)));
+   queues.forEach(q=>picker.add(new Option(queueLabel(q),q.owner)));
    picker.value=current;
    if(picker.selectedIndex<0)picker.selectedIndex=0;
  }

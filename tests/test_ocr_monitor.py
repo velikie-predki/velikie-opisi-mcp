@@ -54,6 +54,9 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(monitor.snapshot()["overview"], dict(count=3, done=1, deferred=1, total=12,
                          unknown=1, accepted=4, rows=12, incoming=240, outgoing=None))
         self.assertEqual(monitor.snapshot(OWNER, scoped=True)["overview"]["count"], 2)
+        progress = {q["owner"]: q["progress"] for q in monitor.snapshot()["queues"]}
+        self.assertEqual(progress[OWNER], dict(count=2, done=1, total=12, accepted=4, unknown=0, documents=0))
+        self.assertEqual(progress[OWNER[:-1] + "1"], dict(count=1, done=0, total=0, accepted=0, unknown=1, documents=0))
 
     def test_interrupted_controller_can_resume_with_its_original_batch(self):
         with queue.session(OWNER) as state:

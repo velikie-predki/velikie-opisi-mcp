@@ -194,11 +194,11 @@ def describe_queue(owner, state, last):
                 weekly=remaining(weekly), weekly_reset_at=weekly.get("reset"))
 
 
-def overview(states, queues):
-    today = time.localtime()[:3]
+def collect_runs(states, queues, *, recent_only=False):
     runs = {}
+    today = time.localtime()[:3]
     for q in queues:
-        if q["count"] == q["done"] and time.localtime(q["updated"])[:3] != today:
+        if recent_only and q["count"] == q["done"] and time.localtime(q["updated"])[:3] != today:
             continue
         state = states[q["owner"]]
         current = queue.job(state) or queue.deferred_job(state)
@@ -220,20 +220,30 @@ def overview(states, queues):
                 total = item.get("planned_sheets") or len(target.get("sheet_ids") or []) or None
             usage = receipt.get("total_usage")
             runs[key] = dict(done=item["done"], deferred=bool(item.get("deferred")),
+                             document=bool(target.get("dtype")),
                              total=total, accepted=accepted or 0, rows=receipt.get("result_rows") or 0,
                              usage=usage if isinstance(usage, dict) else {})
+    return runs.values()
+
+
+def progress_counts(jobs):
+    return dict(count=len(jobs), done=sum(job["done"] for job in jobs),
+                total=sum(job["total"] or 0 for job in jobs),
+                unknown=sum(job["total"] is None for job in jobs),
+                accepted=sum(job["accepted"] for job in jobs))
+
+
+def overview(states, queues):
+    jobs = collect_runs(states, queues, recent_only=True)
 
     def tokens(field):
-        values = [run["usage"].get(field) for run in runs.values()]
+        values = [run["usage"].get(field) for run in jobs]
         measured = [value for value in values if isinstance(value, int)]
         return sum(measured) if measured else None
 
-    jobs = runs.values()
-    return dict(count=len(runs), done=sum(job["done"] for job in jobs),
+    return dict(**progress_counts(jobs),
                 deferred=sum(job["deferred"] for job in jobs),
-                total=sum(job["total"] or 0 for job in jobs),
-                unknown=sum(job["total"] is None for job in jobs),
-                accepted=sum(job["accepted"] for job in jobs), rows=sum(job["rows"] for job in jobs),
+                rows=sum(job["rows"] for job in jobs),
                 incoming=tokens("input_tokens"), outgoing=tokens("output_tokens"))
 
 
@@ -247,6 +257,10 @@ def snapshot(owner="", *, scoped=False, after=0):
                 (" WHERE conversation=?" if scoped else ""), params)
     states = {who: json.loads(raw) for who, raw in rows}
     items = [describe_queue(who, state, last.get(who)) for who, state in states.items()]
+    for item in items:
+        jobs = collect_runs(states, [item])
+        item["progress"] = progress_counts(jobs)
+        item["progress"]["documents"] = sum(job["document"] for job in jobs)
     items.sort(key=lambda item: (item["active"], item["updated"]), reverse=True)
     labels = {who: state["monitor_labels"] for who, state in states.items() if state.get("monitor_labels")}
     return {"queues": items, "overview": overview(states, items), "events": events(owner, after, labels=labels)}
