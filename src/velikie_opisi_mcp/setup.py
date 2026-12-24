@@ -11,6 +11,7 @@ import tomllib
 from importlib import metadata
 from pathlib import Path
 
+from . import agy_setup
 from .credentials import DEFAULT_URL, CredentialStoreUnavailable, prompt_for_key, site_url
 from .monitor_setup import configure_monitor
 from .ocr_notifications import SIDECAR
@@ -204,6 +205,10 @@ def parse_args() -> argparse.Namespace:
     key.add_argument("--set-key", action="store_true", help="Enter or replace the saved key.")
     key.add_argument("--no-key", action="store_true", help="Skip the key prompt.")
     parser.add_argument("--no-monitor", action="store_true", help="Skip OCR monitor setup and shortcuts.")
+    cli = parser.add_mutually_exclusive_group()
+    cli.add_argument("--no-agy", action="store_true", help="Skip Antigravity CLI setup.")
+    cli.add_argument("--install-agy", action="store_true", help="Check/install CLI even for a custom App location.")
+    cli.add_argument("--login-agy", action="store_true", help="Install if missing and sign in interactively.")
     parser.add_argument("--dry-run", action="store_true", help="List pending profile changes without writing files.")
     return parser.parse_args()
 
@@ -214,7 +219,10 @@ def main(args: argparse.Namespace | None = None, executable: Path | None = None)
         url = site_url(args.url)
         home = Path.home()
         executable = executable or Path(sys.executable)
-        edits = configuration(home, executable, tuple(args.client or CLIENTS), url)
+        clients = tuple(args.client or CLIENTS)
+        edits = configuration(home, executable, clients, url)
+        if "antigravity" in clients and not args.no_agy:
+            agy_setup.configure(home, force=args.install_agy, dry_run=args.dry_run, login=args.login_agy)
         for path, data in edits.items():
             if not args.dry_run:
                 replace_file(path, data)

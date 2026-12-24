@@ -129,7 +129,7 @@ function show(data){
   if(q.quota_reset_at>now)notes.push('До обновления квоты '+duration(q.quota_reset_at-now));
   else if(q.retry>now&&!q.hold)notes.push((q.quota_waiting?'Проверка квоты через ':'Проверка через ')+duration(q.retry-now));
   if(q.batch)notes.push('Пачка '+q.batch);
-  if(q.login_required)notes.push('Для входа на машине монитора выполните agy login --no-browser');
+  if(q.login_required)notes.push('Выполните agy login в терминале рабочего стола Antigravity или повторите установку MCP с --client antigravity --login-agy. Затем нажмите «Возобновить».');
   if(q.deferred)notes.push('Отложено объектов '+q.deferred);
   notes.push('Очередь '+q.owner);
   $('info').textContent=notes.join('  ·  ');

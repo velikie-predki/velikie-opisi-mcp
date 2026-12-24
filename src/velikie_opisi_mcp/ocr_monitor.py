@@ -383,7 +383,7 @@ class Monitor(BaseHTTPRequestHandler):
         try:
             status, result = queue_action(owner, action, run)
         except ocr_agent.LoginRequired:
-            status, result = 409, {"message": "CLI требует входа. Выполните agy login --no-browser на машине монитора, затем возобновите очередь.",
+            status, result = 409, {"message": "В терминале рабочего стола Antigravity выполните agy login или повторите установку MCP с --client antigravity --login-agy. Затем возобновите очередь.",
                                    "login_required": True}
         except ocr_agent.NetworkFailure:
             status, result = 503, {"message": "Не удалось проверить вход в Antigravity CLI. Повторите позже."}
