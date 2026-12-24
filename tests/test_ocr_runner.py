@@ -426,13 +426,24 @@ class AgentTests(unittest.TestCase):
         with patch.object(ocr_canvas, "MAX_BYTES_PER_SHEET", 1000):
             self.assertEqual([r[0] for r in ocr_canvas.render(scans, crops)], [30, 31])
 
+    def test_quoted_sheet_ids_must_match_targets_exactly(self):
+        worker = agent()
+        worker.ask.return_value = '[{"fdiid":"30","caseNumFull":"277"},{"fdiid":"31","empty":true}]'
+        rows = ocr.recognize(worker, page())
+        self.assertEqual(json.loads(rows[0]["text"]), [{"fdiid": 30, "caseNumFull": "277"}])
+        self.assertTrue(rows[1]["empty"])
+        for invalid in ("32", "030", "30 ", "+30", "30.0", None, True, 30.0):
+            worker.ask.return_value = json.dumps([{"fdiid": invalid}, {"fdiid": 31}])
+            with self.subTest(invalid=invalid), self.assertRaises(ocr.ModelResponseError):
+                ocr.recognize(worker, page())
+
     def test_missing_or_unexpected_sheet_is_not_silently_accepted(self):
         worker = agent()
         for raw, detail in (
             ('[]', 'Нет результата для листа fdiid=30'),
             ('[{"fdiid":30}]', 'Нет результата для листа fdiid=31'),
             ('[{"fdiid":32}]', 'Запись №1 ссылается на лист вне текущей пачки'),
-            ('[{"fdiid":"30"}]', 'В записи №1 отсутствует целочисленный fdiid'),
+            ('[{}]', 'В записи №1 отсутствует целочисленный fdiid'),
             ('[{"fdiid":30,"empty":true},{"fdiid":30}]', 'Лист fdiid=30 отмечен пустым и содержит записи'),
             ('{"text":"not rows"}', 'Модель должна вернуть JSON-массив объектов с записями'),
         ):

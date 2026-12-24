@@ -593,9 +593,13 @@ def recognize(agent, batch, report=None):
                 report("split_details", fragments=len(details))
             raise EmptyResponse("CLI отклонил запрос с фрагментами") from None
     groups = {i: [] for i in targets}
+    # Accept quoted IDs only when they exactly match an issued target, never a context sheet.
+    quoted_targets = {str(i): i for i in targets}
     blanks = set()
     for number, row in enumerate(validate_rows(rows), 1):
         i = row.get("fdiid")
+        if isinstance(i, str) and i in quoted_targets:
+            i = row["fdiid"] = quoted_targets[i]
         if type(i) is not int:
             raise ModelResponseError(f"В записи №{number} отсутствует целочисленный fdiid")
         if i not in groups:
