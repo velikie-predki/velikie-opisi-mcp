@@ -1055,6 +1055,7 @@ def trash_empty_inventory(inventory_id: int, preview_token: str) -> dict:
 def preview_replaced_inventory(inventory_id: int, target_inventory_id: int | list[int], fund_id: int,
                                trash_fund: bool = False) -> dict:
     """НАРБ-Баш. target_inventory_id — ID замены или список ID всех её частей. fund_id — старый фонд.
+    В составной замене допустимы опубликованные ИИ-описи и полностью набранные вручную части.
     trash_fund=true включает в план и фонд, только если это его последняя опись.
     Проверьте полноту по содержанию всех частей. Новая нумерация приоритетна. Старая опись
     уходит целиком с правками. При blockers или сомнениях остановитесь. Требуется согласие на план.
