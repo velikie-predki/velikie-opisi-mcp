@@ -61,6 +61,16 @@ class InventoryAssemblyTests(unittest.TestCase):
             self.assertEqual(json.loads(request.content), [])
             self.assertNotIn("oper", request.url.params)
 
+    def test_replacement_requires_exact_confirmation(self):
+        server.preview_replaced_inventory(91, 92, 91, trash_fund=True)
+        self.assertEqual(self.requests[-1].url.params["trash_fund"], "1")
+        with self.assertRaises(server.ToolError):
+            server.trash_replaced_inventory(91, 92, 91, "saved", False)
+        server.trash_replaced_inventory(91, 92, 91, "saved", True, trash_fund=True)
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(json.loads(self.requests[-1].content), [
+            dict(inventory_id=91, target_inventory_id=92, fund_id=91, trash_fund=True, confirm=True)])
+
     def test_trash_uses_exact_original_crud_rows(self):
         server.trash_empty_inventory(12, "empty-preview")
         self.assertEqual(json.loads(self.requests[-1].content), [{"id": 12}])
