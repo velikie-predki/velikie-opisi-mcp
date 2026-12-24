@@ -73,7 +73,7 @@ def review_window(status):
     return None, None
 
 
-def prepare_runs(client, tasks, commands, choice, owner, labels):
+def prepare_runs(client, tasks, commands, choice, owner, labels, sizes):
     """Resolve legacy commands exactly once, before anything enters the runnable queue."""
     choices = []
     restart = []
@@ -83,6 +83,8 @@ def prepare_runs(client, tasks, commands, choice, owner, labels):
             raise ValueError("Для выбора укажите recognition_id из ответа choice_required")
         status = run_request(client, task, "status")
         task["recognition_id"] = status["recognition_id"]
+        if type(status.get("total")) is int:
+            sizes[task["recognition_id"]] = status["total"]
         if "object_label" in status:
             label = status["object_label"] or {}
             fields = ("cipher", "title") if task["dtype"] == 1 else ("cipher",)
@@ -250,6 +252,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
     client = Client() if site is None else Client(site)
     notification_chat = None
     labels = {}
+    sizes = {}
     try:
         site = client.site
         if action == "cancel":
@@ -273,7 +276,7 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
                     raise ValueError("Очередь создана для другого сайта")
                 if state.get("cancelling"):
                     raise ValueError("Сначала повторите cancel до подтверждения отмены сайтом")
-            response = prepare_runs(client, tasks, commands, run_choice, conversation, labels)
+            response = prepare_runs(client, tasks, commands, run_choice, conversation, labels, sizes)
             if response:
                 return response
             with queue.session(conversation) as state:
@@ -305,6 +308,10 @@ def control(action, conversation=None, commands=None, effort=None, model=None, r
             if labels:
                 state.setdefault("monitor_labels", {}).update(labels)
             queue.enqueue(state, tasks)
+            for item in state["jobs"]:
+                run = item["target"].get("recognition_id")
+                if run in sizes:
+                    item["planned_sheets"] = sizes[run]
             if run_choice == "review":
                 for item in state["jobs"]:
                     if item["target"] in tasks and not item["done"]:

@@ -20,9 +20,20 @@ th,td{padding:10px 18px;border-top:1px solid #e6ebed;vertical-align:top}td:first
 tr:hover td{background:#f7fafb}.complete,.accepted{color:#126148}.error{color:#a03925}.retry,.retry_empty,.fallback,.quota_low,.quota_exhausted{color:#925410}
 td small{display:block;font-weight:400}#empty{text-align:center;padding:38px 14px;color:#59707b}footer{margin-top:14px}
 @media(max-width:800px){#stats{grid-template-columns:repeat(2,1fr)}th,td{padding:8px}table{min-width:660px}h1{font-size:22px}}
+#overview{padding:16px 20px;margin-bottom:20px;border-top:3px solid #16755e}
+#overall-stats{display:flex;gap:12px 24px;flex-wrap:wrap;margin:12px 0}
+#overall-stats>div{flex:1 0 auto}
+#overall-progress{margin:0}
+#overall-note{display:block;margin-top:8px}
 </style>
 </head><body><main>
 <header><div><small>ВЕЛИКИЕ ОПИСИ &nbsp; / &nbsp; MCP</small><h1>Монитор распознавания</h1></div><div id="live" role="status">Подключение…</div></header>
+<section class="box" id="overview" hidden>
+<div class="row"><h2>Общий прогресс</h2><small id="overall-scope"></small></div>
+<div id="overall-stats"></div>
+<progress id="overall-progress" aria-label="Завершено объектов"></progress>
+<small id="overall-note"></small>
+</section>
 <div class="row"><select id="queue" aria-label="Очередь"><option value="">Все очереди</option></select><small id="counts"></small></div>
 <section class="box" id="summary">
 <div class="row"><h2 id="name"></h2><div id="status"></div></div>
@@ -94,7 +105,39 @@ async function controlQueue(action){
  finally{controlling=false;controls();refresh()}
 }
 actions.forEach(action=>{$(action).onclick=()=>controlQueue(action)});
+function showOverview(data){
+ const totals=data.overview;
+ $('overview').hidden=!totals||!totals.count;
+ if(!totals||!totals.count)return;
+ const pending=data.queues.filter(q=>q.count>q.done);
+ const active=pending.filter(q=>q.active).length;
+ $('overall-scope').textContent=data.scope?'Текущая очередь':'Незавершённые очереди и завершённые сегодня';
+ const values=[
+   ['Готово объектов',num(totals.done)+' / '+num(totals.count)],
+   ['Осталось объектов',num(totals.count-totals.done)],
+   ['Открыто пачек',num(active)],
+   ['Принято листов',num(totals.accepted)+' / '+(totals.total?num(totals.total):'—')+(totals.unknown&&totals.total?' +':'')],
+   ['Строк',num(totals.rows)],
+   ['Учтённые токены · вход / выход',num(totals.incoming)+' / '+num(totals.outgoing)]
+ ];
+ const stats=$('overall-stats');
+ stats.textContent='';
+ for(const [label,value] of values){
+   const card=node('div','');
+   card.append(node('small',label),node('strong',value));
+   stats.append(card);
+ }
+ $('overall-progress').max=totals.count;
+ $('overall-progress').value=totals.done;
+ const notes=['Незавершённых очередей '+pending.length];
+ const paused=pending.filter(q=>q.hold||q.can_resume).length;
+ if(paused)notes.push('На паузе '+paused);
+ if(totals.deferred)notes.push('Отложено объектов '+totals.deferred);
+ if(totals.unknown)notes.push('Число листов пока неизвестно для объектов: '+totals.unknown);
+ $('overall-note').textContent=notes.join('  ·  ');
+}
 function show(data){
+ showOverview(data);
  const queues=data.queues,signature=JSON.stringify(queues.map(q=>[label(q),q.status]));
  if(previous!==signature){
    previous=signature;

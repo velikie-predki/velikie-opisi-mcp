@@ -24,7 +24,10 @@ class MonitorTests(unittest.TestCase):
         self.enterContext(patch.object(queue, "queue_file", return_value=Path(directory) / "queue.sqlite3"))
 
     def test_history_is_optional_and_read_only(self):
-        self.assertEqual(monitor.snapshot(), {"queues": [], "events": []})
+        empty = monitor.snapshot()
+        self.assertEqual(empty["queues"], [])
+        self.assertEqual(empty["events"], [])
+        self.assertEqual(empty["overview"]["count"], 0)
         self.assertFalse(queue.queue_file().exists())
         self.assertFalse(log.log_file().exists())
         with queue.session(OWNER) as state:
@@ -37,6 +40,20 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(data["queues"][0]["recognized"], 4)
         self.assertTrue(data["queues"][0]["hold"])
         self.assertNotIn("untrusted", json.dumps(data))
+
+    def test_overview_counts_each_run_once_and_respects_scope(self):
+        with queue.session(OWNER) as state:
+            queue.enqueue(state, queue.targets("/recognize-inventory 30 recognition_id=42\n/recognize-inventory 31"))
+            state["jobs"][0].update(done=True, receipt=dict(recognized=4, total=4, result_rows=12,
+                                                          total_usage=dict(input_tokens=240)))
+            state["jobs"][1]["planned_sheets"] = 8
+        with queue.session(OWNER[:-1] + "1") as state:
+            queue.enqueue(state, queue.targets("/recognize-inventory 32\n/recognize-inventory 33"))
+            state["jobs"][0].update(deferred=True)
+            state["jobs"][1].update(done=True, cancelled=True)
+        self.assertEqual(monitor.snapshot()["overview"], dict(count=3, done=1, deferred=1, total=12,
+                         unknown=1, accepted=4, rows=12, incoming=240, outgoing=None))
+        self.assertEqual(monitor.snapshot(OWNER, scoped=True)["overview"]["count"], 2)
 
     def test_interrupted_controller_can_resume_with_its_original_batch(self):
         with queue.session(OWNER) as state:
