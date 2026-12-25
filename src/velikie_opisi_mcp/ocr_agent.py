@@ -216,6 +216,10 @@ class InvalidPrompt(RuntimeError):
     """ACP rejected the parameters before streaming an answer."""
 
 
+class ContentBlocked(OcrValidationError):
+    """The CLI explicitly reported a blocked generation for this turn."""
+
+
 class ModelResponseError(OcrValidationError):
     """The model answered, but the payload does not match the current OCR task."""
 
@@ -358,6 +362,10 @@ class Agent:
                 if retry is not None:
                     return retry
                 time.sleep(.1)
+            if any(step["type"] == "ERROR_MESSAGE" and
+                   "blocked by content safety filters" in str(step.get("content", "")).lower()
+                   for step in self.current_steps()):
+                raise ContentBlocked("Фильтр модели заблокировал ответ") from None
             raise
         return answer
 

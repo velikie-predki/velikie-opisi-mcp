@@ -153,7 +153,7 @@ def describe_queue(owner, state, last):
     elif not current:
         status = "Завершено"
     elif not runnable:
-        status = "Отложено · можно возобновить сверку"
+        status = "Отложено · можно возобновить сверку" if current.get("review_id") else "Распознавание отложено"
     elif interrupted:
         status = "Воркер остановлен · можно возобновить"
     elif quota_wait:

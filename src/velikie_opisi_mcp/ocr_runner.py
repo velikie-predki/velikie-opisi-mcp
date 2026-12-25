@@ -812,7 +812,7 @@ def drive(owner, once=False):
             model_failures = 0
             if once:
                 return
-        except ReviewAttemptsExhausted as exc:
+        except (ReviewAttemptsExhausted, ocr.ContentBlocked) as exc:
             with queue.session(owner) as state:
                 if state.get("cancelling") or (state["active"] or {}).get("ticket") != task["ticket"]:
                     return
@@ -821,10 +821,13 @@ def drive(owner, once=False):
                 queue.finish(state, task["ticket"], "recover", now)
                 item["deferred"] = True
                 state["last_batch_at"] = now
-            failed = exc.progress
-            error = OcrValidationError(failed["detail"]) if failed.get("detail") else None
-            record(owner, "review_deferred", target, failed["batch_id"], issue=failed["issue"],
-                   error=error, attempt=failed["attempts"])
+            if isinstance(exc, ocr.ContentBlocked):
+                record(owner, "content_blocked", target, item.get("batch_id"))
+            else:
+                failed = exc.progress
+                error = OcrValidationError(failed["detail"]) if failed.get("detail") else None
+                record(owner, "review_deferred", target, failed["batch_id"], issue=failed["issue"],
+                       error=error, attempt=failed["attempts"])
             model_failures = 0
             if once:
                 return

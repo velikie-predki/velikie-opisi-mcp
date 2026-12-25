@@ -325,6 +325,23 @@ class AgentTests(unittest.TestCase):
             write([prompt, done, prompt, done, done])
             self.assertIsNone(worker.completed_retry(stream))
 
+    def test_filter_diagnostic_requires_current_turn_and_no_valid_retry(self):
+        worker = object.__new__(ocr.Agent)
+        worker.id, worker.chunks, worker.turns = OWNER, [], 0
+        def request(*args, **kwargs):
+            worker.chunks.extend(['[{"title":"cut', '\n', 'refused'])
+            return {"stopReason":"end_turn"}
+        worker.request = request
+        blocked = dict(type="ERROR_MESSAGE", content="A response attempt was blocked by content safety filters")
+        with patch.object(ocr.time, "sleep"), patch.object(worker, "current_steps", return_value=[blocked]):
+            with self.assertRaises(ocr.ContentBlocked):
+                worker.ask([])
+            with patch.object(worker, "completed_retry", return_value="[]"):
+                self.assertEqual(worker.ask([]), "[]")
+        with patch.object(ocr.time, "sleep"), patch.object(worker, "current_steps", return_value=[]):
+            with self.assertRaises(json.JSONDecodeError):
+                worker.ask([])
+
     def test_default_sends_whole_images_once_and_excludes_context(self):
         worker = agent()
         source = page()
@@ -878,6 +895,18 @@ class ControllerTests(unittest.TestCase):
         events = [e["kind"] for e in reversed(ocr_monitor.events(OWNER))]
         self.assertEqual([e for e in events if e in ("split_timeout", "wait_prompt", "prompt_retry")],
                          ["split_timeout", "wait_prompt", "prompt_retry"])
+
+    def test_blocked_response_defers_only_current_run_without_submitting(self):
+        self.enqueue("/recognize-inventory 11 recognition_id=51\n/recognize-inventory 12 recognition_id=52")
+        self.request.side_effect = [dict(page(), recognition_id=51), dict(complete=True, recognition_id=52)]
+        with patch.object(ocr, "recognize", side_effect=ocr.ContentBlocked("blocked")):
+            runner.drive(OWNER)
+        calls = [call.args[0] for call in self.request.call_args_list]
+        self.assertEqual([(c["action"], c["recognition_id"]) for c in calls], [("exchange",51), ("exchange",52)])
+        with queue.session(OWNER) as state:
+            self.assertEqual(queue.deferred_job(state)["target"]["recognition_id"], 51)
+            self.assertTrue(state["jobs"][1]["done"])
+        self.assertIn("content_blocked", [e["kind"] for e in ocr_monitor.events(OWNER)])
 
     def test_bad_ocr_json_splits_the_issued_batch_without_submitting_partial_rows(self):
         self.enqueue("/recognize-inventory 11 recognition_id=51")
