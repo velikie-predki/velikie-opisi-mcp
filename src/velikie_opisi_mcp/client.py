@@ -167,7 +167,7 @@ class Client:
         if action in {"session", "login", "logout"}:
             if action != "logout":
                 self._accept_session(response, result)
-            return {k: result[k] for k in ("authenticated", "trusted", "user_id", "can_enter_closed", "sysBuild", "sysBuildSub") if k in result}
+            return {k: result[k] for k in ("authenticated", "trusted", "user_id", "can_enter_closed", "sysBuild", "sysBuildSub", "job_restriction") if k in result}
         if action == "inventory_recognition" and key is not None:
             session = result.pop("mcp_session", None)
             if not isinstance(session, dict) or session.get("authenticated") is not True:
