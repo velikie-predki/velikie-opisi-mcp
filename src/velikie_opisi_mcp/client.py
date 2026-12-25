@@ -116,7 +116,7 @@ class Client:
             response = self.http.send(request)
         except httpx.HTTPError as exc:
             raise ConnectionFailed("VO connection failed; the operation was not retried. Check its state before repeating.") from exc
-        if action == "inventory_recognition" and response.status_code in (408, 502, 503, 504):
+        if action == "inventory_recognition" and response.status_code in (408, 500, 502, 503, 504):
             raise ConnectionFailed(f"VO temporarily unavailable (HTTP {response.status_code}).")
         if 300 <= response.status_code < 400:
             raise ApiError("VO returned a redirect; configure the final HTTPS site URL")
@@ -132,6 +132,9 @@ class Client:
         if response.is_error or payload.get("success") is False or (isinstance(result, dict) and result.get("success") is False):
             # Never echo the HTTP request, credentials, cookies or unbounded server HTML.
             message = payload.get("error") or result.get("errors") or payload.get("errors") or f"HTTP {response.status_code}"
+            # A bootstrap failure can reach the JSON fallback after HTTP headers were sent.
+            if action == "inventory_recognition" and response.status_code == 200 and message == "Ошибка сервера.":
+                raise ConnectionFailed("VO recognition server unavailable.")
             if response.status_code in (403, 429) and message == LoginThrottled.message:
                 raise LoginThrottled(response.headers.get("Retry-After"))
             if response.status_code == 403 and isinstance(message, str) and message.startswith("Сессия истекла."):

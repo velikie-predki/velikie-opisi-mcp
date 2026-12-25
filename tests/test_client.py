@@ -255,6 +255,9 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             if len(requests) == 1:
                 # The site might have accepted a submission before the response was lost.
                 raise httpx.ReadError("connection lost", request=req)
+            if len(requests) in (2, 3):
+                return httpx.Response(500 if len(requests) == 2 else 200, json={
+                    "success": False, "error": "Ошибка сервера."})
             if len(requests) <= len(expected_delays):
                 return httpx.Response(503, text="temporarily unavailable")
             return httpx.Response(200, json={"result": {"complete": True}})
