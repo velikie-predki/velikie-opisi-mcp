@@ -105,6 +105,43 @@ def session() -> dict:
         raise ToolError(str(error)) from None
 
 
+def _published_edit(action: str, body: dict) -> dict:
+    if body.get("changes") is not None:
+        if not body["changes"] or not body.get("row_id") or not body.get("revision") or not body.get("model"):
+            raise ValueError("Для правки нужны точный ID строки, revision, изменения и название модели ИИ.")
+    elif body.get("remark"):
+        raise ValueError("Передайте исправляемые поля вместе с комментарием.")
+    client = api()
+    client.ready()
+    return client.request(action, post=True, body={k: v for k, v in body.items() if v is not None})
+
+
+@app.tool(annotations=WRITE)
+def review_published_ai_cases(inventory_id: int, case_id: int | None = None, after_id: int = 0,
+                              limit: int = 20, changes: dict[str, str | int] | None = None,
+                              revision: str | None = None, model: str | None = None) -> dict:
+    """Проверить опубликованные ИИ-заголовки свободных листов без взятия задания.
+    Чтение без changes, до 50 дел, next_after_id для продолжения. Сверьте со сканом.
+    Для правки одного дела передайте case_id, revision из чтения, фактическое название модели
+    и только изменённые поля из fields. Правка сразу публична, пишется в историю, статус ИИ остаётся.
+    Не сдавайте задания. Если лист занят, используйте suggest_fix.
+    """
+    return _published_edit("review_published_ai_cases", dict(did=inventory_id, row_id=case_id,
+        after_id=after_id, limit=limit, changes=changes, revision=revision, model=model))
+
+
+@app.tool(annotations=WRITE)
+def suggest_fix(dtype: Literal[0, 1], did: int, row_id: int, changes: dict[str, str | int] | None = None,
+                revision: str | None = None, model: str | None = None, remark: str = "") -> dict:
+    """Ctrl+Enter. Запрос на исправление дела (dtype=0, did описи) или записи документа (1, did документа).
+    Без changes возвращает доступные поля и revision. Для отправки корректору укажите revision,
+    изменённые поля, фактическую модель ИИ и при необходимости комментарий без личных данных.
+    Исходная запись не меняется. Отправляйте только по поручению пользователя.
+    """
+    return _published_edit("suggest_fix", dict(dtype=dtype, did=did, row_id=row_id, changes=changes,
+        revision=revision, model=model, remark=remark))
+
+
 @app.tool(annotations=READ)
 def job_check(job_id: int) -> dict:
     """Проверить задание по правилам ручной сдачи, без изменений. При ok=false остановитесь.
