@@ -977,10 +977,12 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(clock[0] - start, queue.RECHECK)
         self.assertEqual(len(self.workers), 1)
 
-    def test_lost_receipt_uses_checkpoint(self):
+    @patch.object(runner.ocr_cleanup, "release")
+    def test_lost_receipt_uses_checkpoint(self, release):
         self.enqueue("/recognize-inventory 11")
-        self.request.side_effect = [page(), RuntimeError("lost"), dict(complete=True)]
+        self.request.side_effect = [page(), RuntimeError("lost"), dict(complete=True, batch_id="a"*32, accepted_image_ids=[30, 31])]
         runner.drive(OWNER)
+        release.assert_not_called()
         with queue.session(OWNER) as state:
             self.assertEqual(state["hold"], "lost")
             self.assertIsNotNone(queue.checkpoint(queue.job(state)))
@@ -988,6 +990,10 @@ class ControllerTests(unittest.TestCase):
         runner.drive(OWNER)
         self.assertEqual(len(self.workers), 1)
         self.assertEqual(self.request.call_args_list[-1], self.request.call_args_list[-2])
+        release.assert_called_once()
+        pending, receipt = release.call_args.args
+        self.assertTrue(runner.ocr_cleanup.acknowledged(pending, receipt))
+        self.assertEqual(pending["workers"], [OWNER])
         from velikie_opisi_mcp.ocr_monitor import events
         self.assertEqual([e["kind"] for e in events(OWNER)[:4]], ["complete", "resubmit", "quota", "error"])
 

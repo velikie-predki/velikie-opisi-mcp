@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 
-from . import antigravity_queue as queue, ocr_agent as ocr
+from . import antigravity_queue as queue, ocr_agent as ocr, ocr_cleanup
 from .ocr_events import OcrValidationError, error_detail, record, reason, quota_levels, run_for_batch, target_name
 from .ocr_monitor import MonitorStartError, launch as launch_monitor
 
@@ -392,7 +392,7 @@ def call(target, action, **params):
     return asyncio.run(_inventory_recognition(action=action, **target, **params))
 
 
-def checkpoint(owner, ticket, batch_id, results, usage):
+def checkpoint(owner, ticket, batch_id, results, usage, targets=None):
     if not queue.BATCH.fullmatch(batch_id):
         raise OcrValidationError("Неверный идентификатор пачки при сохранении результата")
     with queue.session(owner) as state:
@@ -400,6 +400,8 @@ def checkpoint(owner, ticket, batch_id, results, usage):
             raise RuntimeError("Отмена запрошена")
         current = queue.active_job(state, ticket)
         current.update(batch_id=batch_id, usage_snapshot=usage)
+        current["scan_cleanup"] = dict(batch_id=batch_id, targets=targets,
+                                       workers=[usage.get("conversation_id")])
         path = queue.results_path(current)
         if path.resolve() != path:
             raise OcrValidationError("Файл результата находится вне ожидаемого каталога пачки")
@@ -518,6 +520,7 @@ def review(task, model, effort, owner=None, *, cancelled=None):
         return {**status, f"{kind}_review_summary": window["summary"]}
     if not isinstance(batch_id, str) or not queue.BATCH.fullmatch(batch_id):
         raise OcrValidationError("Сайт вернул неверный идентификатор задачи сверки")
+    workers = []
     if window["stage"] == "preview":
         summary = window["summary"]
         expected = {
@@ -572,6 +575,7 @@ def review(task, model, effort, owner=None, *, cancelled=None):
                 except (json.JSONDecodeError, ocr.EmptyResponse, ocr.ModelResponseError) as exc:
                     failure = exc
                 usage = agent.snapshot({})
+            workers.append(usage.get("conversation_id"))
             tokens = {key: usage[key] for key in REVIEW_TOKEN_FIELDS if type(usage.get(key)) is int}
             for key, value in tokens.items():
                 total_tokens[key] = total_tokens.get(key, 0) + value
@@ -600,6 +604,7 @@ def review(task, model, effort, owner=None, *, cancelled=None):
             if state.get("cancelling"):
                 raise RuntimeError("Отмена запрошена")
             current = queue.active_job(state, task["ticket"])
+            current["scan_cleanup"] = dict(batch_id=batch_id, review=True, workers=workers)
             current["review_checkpoint"] = submission
             current.pop("review_failures", None)
         record(owner, "save_review", target, batch_id, **{key: usage.get(key) for key in REVIEW_TOKEN_FIELDS})
@@ -675,7 +680,7 @@ def batch(owner, task, quota, model, effort):
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             after = {}
         usage = agent.snapshot(after)
-        path = checkpoint(owner, task["ticket"], batch_id, results, usage)
+        path = checkpoint(owner, task["ticket"], batch_id, results, usage, page["target_image_ids"])
         report("save", input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"),
                **quota_levels(after))
     report("submit")
@@ -692,6 +697,7 @@ def accept(owner, ticket, receipt):
             if receipt.get("batch_id") != saved_review["batch_id"]:
                 raise OcrValidationError("Сайт не подтвердил приёмку сохранённой задачи сверки")
             current.pop("review_checkpoint")
+        pending = current.pop("scan_cleanup", None)
         measured = (current.pop("usage_snapshot", None) or {}).get("quota", {})
         current["receipt"] = state["last_receipt"] = receipt
         if review_pending(receipt):
@@ -711,6 +717,7 @@ def accept(owner, ticket, receipt):
             blocked = queue.quota_gate(state, now, measured)
             if blocked and blocked["reason"] == "quota_exhausted":
                 state["next_check_at"] = blocked["retry_at"]
+    ocr_cleanup.release(pending, receipt)
     stage = ("complete" if done else "review_next" if review_pending(receipt) else
              "retry" if rejected or receipt.get("can_retry") else "accepted")
     record(owner, stage, current["target"], batch_id, seconds=elapsed, review_accepted=int(review_accepted),
@@ -750,10 +757,14 @@ def network_wait(owner, stage, attempt, ticket=None, delay=None):
     raise WaitStopped
 
 
-def drive(owner, once=False):
+def drive(owner, once=False, *, maintain_logs=False):
     from . import server
     quota_failures = model_failures = 0
+    next_rotation = 0
     while True:
+        if maintain_logs and time.monotonic() >= next_rotation:
+            ocr_cleanup.rotate()
+            next_rotation = time.monotonic() + ocr_cleanup.HOUR
         with queue.session(owner) as state:
             item = queue.job(state)
             if state["hold"] or not item:
@@ -877,7 +888,7 @@ def main(owner, action):
                     raise ValueError("Очередь другого сайта")
                 if action == "resume" or not state.get("quota_wait") and not state.get("blocked_until"):
                     state.pop("next_check_at", None)
-            drive(owner, action == "one")
+            drive(owner, action == "one", maintain_logs=True)
         except Exception as exc:
             record(owner, "error", error=exc)
             with queue.session(owner) as state:

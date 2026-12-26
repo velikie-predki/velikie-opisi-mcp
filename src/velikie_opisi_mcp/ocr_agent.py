@@ -455,12 +455,6 @@ def isolated(model, effort):
                 except (BrokenPipeError, subprocess.TimeoutExpired):
                     proc.kill()
                     proc.wait()
-                if hasattr(agent, "logs"):
-                    media = agent.logs / "media"
-                    if media.resolve() == media:
-                        for path in media.glob("step_*_media_*.jpg"):
-                            if re.fullmatch(r"step_\d+_media_\d+\.jpg", path.name) and not path.is_symlink():
-                                path.unlink(missing_ok=True)
 
 
 def text(value):
