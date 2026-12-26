@@ -45,7 +45,7 @@ def release(pending, receipt):
                 continue
             brain = root() / "brain" / worker
             for directory, pattern in (
-                (brain / ".user_uploaded", r"uploaded_media_[0-9]+_[0-9]+\.jpg"),
+                (brain / ".user_uploaded", r"uploaded_media_(?:[0-9]+_)?[0-9]+\.jpg"),
                 (brain / ".system_generated" / "logs" / "media", r"step_[0-9]+_media_[0-9]+\.jpg"),
                 (brain / ".system_generated" / "media", r"step_[0-9]+_media_[0-9]+\.jpg"),
             ):

@@ -24,7 +24,9 @@ class CleanupTest(unittest.TestCase):
         self.pending = dict(workers=[self.worker], batch_id="one", targets=[3, 4])
 
     def test_only_matching_complete_receipt_removes_media(self):
-        other = self.image.with_name("original.jpg")
+        single = self.image.with_name("uploaded_media_123.jpg")
+        single.touch()
+        other = self.image.with_name("uploaded_media_backup.jpg")
         other.touch()
         step = self.brain / ".system_generated/logs/media/step_1_media_2.jpg"
         step.parent.mkdir(parents=True)
@@ -33,9 +35,9 @@ class CleanupTest(unittest.TestCase):
                         dict(batch_id="one", accepted_image_ids=[3]),
                         dict(batch_id="one", accepted_image_ids=[3, 4], retry=[4])]:
             cleanup.release(self.pending, receipt)
-            self.assertTrue(self.image.exists() and step.exists())
+            self.assertTrue(self.image.exists() and single.exists() and step.exists())
         cleanup.release(self.pending, dict(batch_id="one", accepted_image_ids=[4, 3]))
-        self.assertFalse(self.image.exists() or step.exists())
+        self.assertFalse(self.image.exists() or single.exists() or step.exists())
         self.assertTrue(other.exists())
 
     def test_review(self):
