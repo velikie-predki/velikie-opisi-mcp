@@ -1,4 +1,4 @@
-"""Install OCR monitor launchers without opening the app or starting its service."""
+"""Install OCR monitor launchers and offer persistent Linux service operation."""
 
 import os
 import plistlib
@@ -50,6 +50,35 @@ def escape_quoted(value: str, special: str) -> str:
     return '"' + "".join("\\" + char if char in special else char for char in value) + '"'
 
 
+def offer_persistence(unit: str, options: dict) -> None:
+    if not shutil.which("loginctl"):
+        return
+    uid = str(os.getuid())
+    check = ["loginctl", "show-user", uid, "-p", "Linger", "--value"]
+    systemctl = ["systemctl", "--user"]
+    try:
+        linger = subprocess.run(check, **options).stdout.strip()
+        enabled = subprocess.run([*systemctl, "is-enabled", unit], **options).stdout.strip()
+        if linger == b"yes" and enabled == b"enabled":
+            return
+        if linger not in (b"yes", b"no") or enabled not in (b"enabled", b"disabled", b"enabled-runtime"):
+            print("Не удалось проверить постоянную работу монитора. Проверьте Linger и автозапуск.", file=sys.stderr)
+            return
+        if not confirm("Включить автозапуск монитора и работу очередей после выхода из SSH? "
+                       "Linger сохраняет все пользовательские службы после выхода."):
+            print("После выхода из последнего сеанса очереди могут остановиться. См. GUIDE.md.")
+            return
+        if linger == b"no":
+            subprocess.run(["loginctl", "enable-linger", uid], check=True, **options)
+        subprocess.run([*systemctl, "enable", "--now", unit], check=True, **options)
+        if subprocess.run(check, **options).stdout.strip() != b"yes":
+            raise ValueError("Linger")
+        print("Автозапуск монитора и работа после выхода из SSH включены.")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("Постоянная работа монитора не подтверждена. Проверьте loginctl enable-linger "
+              f"и systemctl --user enable --now {unit}.", file=sys.stderr)
+
+
 def linux_service(home: Path, executable: Path, unit_text) -> bool:
     if not shutil.which("systemctl"):
         return False
@@ -62,6 +91,7 @@ def linux_service(home: Path, executable: Path, unit_text) -> bool:
     status = subprocess.run([*systemctl, "show", "-p", "LoadState", "--value", unit], **options)
     state = status.stdout.decode(errors="replace").strip()
     if state == "loaded":
+        offer_persistence(unit, options)
         return True
     if state != "not-found" or not confirm("Настроить пользовательскую службу монитора systemd?"):
         return False
@@ -80,6 +110,7 @@ def linux_service(home: Path, executable: Path, unit_text) -> bool:
         with path.open("x", encoding="utf-8") as stream:
             stream.write(text.replace(default, f"Environment={value}", 1))
     subprocess.run([*systemctl, "daemon-reload"], check=True, **options)
+    offer_persistence(unit, options)
     return True
 
 
@@ -158,15 +189,17 @@ def mac_shortcut(home: Path, executable: Path, replace_file) -> None:
 def configure_monitor(home: Path, executable: Path, unit_text, replace_file) -> None:
     linux = sys.platform.startswith("linux")
     try:
-        if not tkinter_available(executable) and not (linux and install_linux_tk(executable)):
-            print("Для ярлыка монитора нужен Tkinter. Установите его для этого Python и повторите настройку.")
-            return
+        has_tk = tkinter_available(executable) or (linux and install_linux_tk(executable))
         if linux:
             try:
                 service = linux_service(home, executable, unit_text)
             except (OSError, ValueError, subprocess.SubprocessError):
                 print("Не удалось настроить службу монитора. Ярлык откроет отдельное окно управления.", file=sys.stderr)
                 service = False
+        if not has_tk:
+            print("Для ярлыка монитора нужен Tkinter. Установите его для этого Python и повторите настройку.")
+            return
+        if linux:
             linux_shortcuts(home, executable, service, replace_file)
         elif sys.platform == "win32":
             windows_shortcut(executable)

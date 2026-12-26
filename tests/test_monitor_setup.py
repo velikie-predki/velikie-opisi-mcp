@@ -84,6 +84,39 @@ class MonitorSetupTests(unittest.TestCase):
         confirm.assert_not_called()
         systemctl.assert_called_once()
 
+    def test_persistence_on_headless_linux_and_updates(self):
+        unit = monitor.APP_ID + ".service"
+        for existing, linger, enabled, consent in [
+                (False, b"no", b"disabled", True), (True, b"no", b"enabled", True),
+                (True, b"yes", b"disabled", True), (True, b"yes", b"enabled", False),
+                (True, b"no", b"disabled", False)]:
+            with self.subTest(existing=existing, linger=linger, enabled=enabled, consent=consent):
+                commands = []
+
+                def run(command, **kwargs):
+                    commands.append(command)
+                    output = b""
+                    if "show" in command:
+                        output = b"loaded" if existing else b"not-found"
+                    if "show-user" in command:
+                        output = b"yes" if any("enable-linger" in c for c in commands) else linger
+                    if "is-enabled" in command:
+                        output = enabled
+                    return subprocess.CompletedProcess(command, 0, output)
+
+                with (patch.object(sys, "platform", "linux"),
+                      patch.object(monitor, "tkinter_available", return_value=False),
+                      patch.object(monitor, "install_linux_tk", return_value=False),
+                      patch.object(monitor.shutil, "which", side_effect=lambda name: name),
+                      patch.object(monitor, "confirm", return_value=consent) as ask,
+                      patch.object(monitor.subprocess, "run", side_effect=run)):
+                    self.configure()
+                if linger == b"yes" and enabled == b"enabled":
+                    ask.assert_not_called()
+                self.assertEqual(["loginctl", "enable-linger", "1000"] in commands, consent and linger == b"no")
+                self.assertEqual(["systemctl", "--user", "enable", "--now", unit] in commands, consent)
+                self.assertFalse(any("restart" in command for command in commands))
+
     def test_no_package_install_after_decline_or_without_terminal(self):
         self.enterContext(patch.object(os, "geteuid", return_value=0, create=True))
         self.enterContext(patch.object(monitor.shutil, "which", return_value="apt-get"))
