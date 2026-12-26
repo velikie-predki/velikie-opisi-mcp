@@ -185,11 +185,12 @@ def record_quotas(state: dict, current: dict, now: float) -> dict:
         if reset <= now or type(remaining) not in (float, int) or not 0 <= remaining <= 1:
             continue
         previous = state["samples"].get(bucket, {})
-        if previous.get("reset") == reset:
+        if previous.get("reset", 0) >= reset:
+            # CLI may revise a future reset backwards. Only expired readings are stale.
+            # Never gain budget or shorten a known exhaustion from an earlier estimate.
+            if previous["remaining"] == 0:
+                reset = previous["reset"]
             remaining = min(remaining, previous["remaining"])
-        elif previous.get("reset", 0) > reset:
-            # A stale reply may still carry the previous window after a refresh.
-            continue
         reading = {"remaining": remaining, "reset": reset}
         state["samples"][bucket] = readings[bucket] = reading
     return readings

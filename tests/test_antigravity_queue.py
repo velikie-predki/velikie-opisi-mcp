@@ -89,6 +89,20 @@ class AntigravityQueueTests(unittest.TestCase):
         self.assertEqual(queue.claim(self.state, NOW, quotas())["target"]["recognition_id"], 80)
         self.assertEqual(queue.targets("/recognize-inventory 12600 sheets=101,103"), [])
 
+    def test_revised_future_reset_does_not_stall_or_increase_quota(self):
+        queue.record_quotas(self.state, quotas(weekly=1), NOW)
+        current = quotas(weekly=.23, weekly_reset=NOW + 3000)
+        self.assertIsNone(queue.quota_gate(self.state, NOW + 1, current))
+        self.assertEqual(self.state["samples"]["gemini-weekly"], {"remaining":.23, "reset":NOW + 3000})
+        earlier = quotas(weekly=.7, weekly_reset=NOW + 2000)
+        self.assertIsNone(queue.quota_gate(self.state, NOW + 2, earlier))
+        self.assertEqual(self.state["samples"]["gemini-weekly"]["remaining"], .23)
+
+    def test_earlier_estimate_cannot_unlock_zero_quota(self):
+        queue.quota_gate(self.state, NOW, quotas(weekly=0))
+        wait = queue.quota_gate(self.state, NOW + 1, quotas(weekly=.23, weekly_reset=NOW + 3000))
+        self.assertEqual((wait["reason"], wait["retry_at"]), ("quota_exhausted", NOW + 5000))
+
     def test_missing_or_stale_window_is_not_treated_as_available(self):
         self.assertEqual(queue.quota_gate(self.state, NOW, {"gemini-5h": quotas()["gemini-5h"]})["reason"], "quota_unavailable")
         self.assertEqual(queue.quota_gate(self.state, NOW + 501, quotas())["reason"], "quota_unavailable")
